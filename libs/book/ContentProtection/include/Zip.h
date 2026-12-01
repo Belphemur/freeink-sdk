@@ -9,6 +9,7 @@
 //
 // Freestanding C++17.
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <memory>
@@ -34,6 +35,10 @@ class ZipScan {
   bool open(ByteSource& source);
 
   const ZipEntryInfo* find(const std::string& name) const;
+  size_t count() const { return entryCount_; }
+  const ZipEntryInfo* entry(size_t index) const {
+    return index < entryCount_ ? entries_.get() + index : nullptr;
+  }
 
   // Offset of an entry's raw stored data (past its local header).
   bool dataOffset(ByteSource& source, const ZipEntryInfo& entry, uint64_t* out) const;
