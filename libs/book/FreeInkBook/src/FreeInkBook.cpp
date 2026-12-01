@@ -46,7 +46,8 @@ BookStatus Book::open(BookSource& source, Arena& bookArena, Arena& scratch) {
     scratch.release(encMark);
     // Unparseable encryption manifest: assume the worst rather than render
     // garbage.
-    if (encStatus != BookStatus::Ok || scan.contentEncrypted) return BookStatus::Encrypted;
+    if (encStatus != BookStatus::Ok || (scan.contentEncrypted && !source.decryptsContent()))
+      return BookStatus::Encrypted;
   }
 
   const ZipEntry* container = zip_.find("META-INF/container.xml");

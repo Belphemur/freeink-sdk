@@ -815,7 +815,8 @@ BookStatus BookCatalog::build(BookSource& source, CacheStorage& cache, Arena& sc
       const size_t marked = parse.mark();
       const BookStatus encStatus = XmlSax::parseEntry(source, encEntry, parse, scan);
       parse.release(marked);
-      if (encStatus != BookStatus::Ok || scan.contentEncrypted) return BookStatus::Encrypted;
+      if (encStatus != BookStatus::Ok || (scan.contentEncrypted && !source.decryptsContent()))
+        return BookStatus::Encrypted;
     }
   }
 

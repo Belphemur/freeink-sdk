@@ -74,6 +74,22 @@ python3 ../fixtures/gen_stored_epub.py "$BUILD_DIR/fixtures/minimal" \
 ls "$BUILD_DIR/fixtures/minimal/OEBPS/images/pattern_512.jpg" >/dev/null 2>&1 \
   || echo "note: pattern_512.jpg absent — testJpegScaleArenaRetry will skip"
 
+# Content-encrypted twin: the manifest scan must fail closed for a raw source
+# and admit a decrypting source (see test_decrypting_source.cpp).
+ENCRYPTED_STAGE="$BUILD_DIR/fixtures/encrypted"
+cp -R "$BUILD_DIR/fixtures/minimal" "$ENCRYPTED_STAGE"
+mkdir -p "$ENCRYPTED_STAGE/META-INF"
+cat > "$ENCRYPTED_STAGE/META-INF/encryption.xml" <<'EOF2'
+<?xml version="1.0" encoding="UTF-8"?>
+<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <EncryptedData>
+    <EncryptionMethod Algorithm="http://www.idpf.org/2007/crypto#aes128-cbc"/>
+    <CipherReference URI="OEBPS/text/ch2.xhtml"/>
+  </EncryptedData>
+</encryption>
+EOF2
+make_epub "$ENCRYPTED_STAGE" encrypted.epub -9
+
 # Real-fixture JPEG pages (committed under ../fixtures/images) for the
 # JPEGDEC front-end parity test. Stored entries so the render needs no
 # 32 KB inflate window; skipped when the fixtures are absent.
@@ -232,6 +248,10 @@ c++ -std=c++17 -Wall -Wextra -Werror $INCLUDES \
   $CORE_SRCS test_deflate_robustness.cpp "$BUILD_DIR"/obj/*.o $LD_LIBS \
   -o "$BUILD_DIR/test_deflate_robustness"
 
+c++ -std=c++17 -Wall -Wextra -Werror $INCLUDES \
+  $CORE_SRCS test_decrypting_source.cpp "$BUILD_DIR"/obj/*.o $LD_LIBS \
+  -o "$BUILD_DIR/test_decrypting_source"
+
 python3 ../../tools/hyphc.py ../../third_party/hyphen-patterns/hyph-en-us.pat.txt \
   "$BUILD_DIR/hyph-en-us.fibh"
 python3 ../../tools/hyphc.py ../fixtures/hyph-test-ru.pat.txt \
@@ -246,3 +266,4 @@ mkdir -p "$BUILD_DIR/cache"
 "$BUILD_DIR/test_font" "$BUILD_DIR/fixtures" ../fixtures/fonts/DejaVuSans.ttf
 "$BUILD_DIR/test_catalog" "$BUILD_DIR/fixtures" "$BUILD_DIR/cache"
 "$BUILD_DIR/test_deflate_robustness" "$BUILD_DIR/fixtures"
+"$BUILD_DIR/test_decrypting_source" "$BUILD_DIR/fixtures" "$BUILD_DIR/cache"
