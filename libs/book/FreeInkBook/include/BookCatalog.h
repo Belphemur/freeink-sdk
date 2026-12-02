@@ -15,7 +15,8 @@
 //              + the metadata strings + resolved CSS/cover entries
 //              -- ~44 KB for a 1,732-spine omnibus
 //   on SD      spine/manifest name pool, TOC records + title pool, full
-//              entry records (16 B, random access by index)
+//              entry records (24 B, random access by index; carry the
+//              encryption manifest's plaintext length + method)
 //
 // The file is keyed by a fingerprint of the ZIP central directory plus the
 // catalog format version; open() returns Stale when the container changed
@@ -30,8 +31,9 @@
 // the very end so the writer streams every section without rewinding):
 //   namePool     manifest hrefs, NUL-terminated
 //   titlePool    TOC titles + fragments, NUL-terminated
-//   entryRecords entryCount x 16 B {u32 localHeaderOffset, u32 compressedSize,
-//                u32 uncompressedSize, u16 method, u16 reserved}, hash-sorted
+//   entryRecords entryCount x 24 B {u32 localHeaderOffset, u32 compressedSize,
+//                u32 uncompressedSize, u16 method, u16 contentMethod,
+//                u32 plaintextSize, u16 reserved, u16 pad}, hash-sorted
 //   spineRecords spineCount x 16 B {u32 nameOffset, u32 localHeaderOffset,
 //                u32 uncompressedSize, u16 method, u16 entryIndex}
 //   tocRecords   tocCount x 12 B {u32 titleOffset, u32 fragmentOffset,

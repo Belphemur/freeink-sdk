@@ -331,7 +331,8 @@ uint64_t dataOffsetOf(RawSource& raw, const ZipEntry& entry) {
          le16(local + 28);
 }
 
-void testEncryptedChapter(const char* fixtures, const char* name, bool storedPlaintext) {
+void testEncryptedChapter(const char* fixtures, const char* cacheDir, const char* name,
+                          bool storedPlaintext) {
   RawSource raw;
   CHECK(raw.load(fixture(fixtures, name)));
   RawSource expected;
@@ -403,11 +404,50 @@ void testEncryptedChapter(const char* fixtures, const char* name, bool storedPla
   scratch.release(marked);
   CHECK(ctx.calls > 0);
   if (storedPlaintext) {
-    // A stored plaintext must never expose the IV or PKCS#7 padding.
     // The callback may decrypt whole AES blocks internally, but must never
     // reach past the ciphertext's last block.
     CHECK(ctx.maxEnd <= ctx.ivOffset + ((expected.bytes.size() + 15) / 16) * 16);
   }
+
+  // The SD-backed catalog must carry the same per-entry metadata so the TTF
+  // engine inflates a manifest-Method=8 entry whose ZIP member is stored.
+  HostCacheStorage cache(cacheDir);
+  cache.remove(BookCatalog::kCatalogName);
+  {
+    Arena buildScratch(scratchBuf, sizeof(scratchBuf));
+    CHECK_EQ(static_cast<int>(BookCatalog::build(decrypted, cache, buildScratch)),
+             static_cast<int>(BookStatus::Ok));
+  }
+  uint8_t catBookBuf[32 * 1024] = {};
+  Arena catBookArena(catBookBuf, sizeof(catBookBuf));
+  Arena catScratch(scratchBuf, sizeof(scratchBuf));
+  BookCatalog catalog;
+  CHECK_EQ(static_cast<int>(catalog.open(decrypted, cache, catBookArena, catScratch)),
+           static_cast<int>(BookStatus::Ok));
+  const int spineIndex = catalog.spineIndexForHref("OEBPS/text/ch2.xhtml");
+  CHECK(spineIndex >= 0);
+  if (spineIndex < 0) return;
+  ZipEntry catEntry;
+  CHECK_EQ(static_cast<int>(catalog.spineEntry(static_cast<size_t>(spineIndex), &catEntry)),
+           static_cast<int>(BookStatus::Ok));
+  CHECK_EQ(catEntry.contentMethod, storedPlaintext ? 0u : 8u);
+  CHECK_EQ(catEntry.plaintextSize, expected.bytes.size());
+  const size_t catMark = catScratch.mark();
+  ZipEntryReader catReader;
+  CHECK_EQ(static_cast<int>(catReader.open(decrypted, catEntry, catScratch)),
+           static_cast<int>(BookStatus::Ok));
+  std::vector<uint8_t> catOutput;
+  uint8_t catChunk[997];
+  for (;;) {
+    const int32_t n = catReader.read(catChunk, sizeof(catChunk));
+    CHECK(n >= 0);
+    if (n <= 0) break;
+    catOutput.insert(catOutput.end(), catChunk, catChunk + n);
+    CHECK(catOutput.size() <= expected.bytes.size() + 16);
+  }
+  CHECK_EQ(catOutput.size(), expected.bytes.size());
+  CHECK(catOutput == expected.bytes);
+  catScratch.release(catMark);
 }
 
 void testEncryptedManifestGate(const char* fixtures, const char* cacheDir) {
@@ -466,8 +506,8 @@ int main(int argc, char** argv) {
   }
   testPassThrough(argv[1]);
   testDecryptWindows();
-  testEncryptedChapter(argv[1], "encrypted.epub", true);
-  testEncryptedChapter(argv[1], "encrypted_deflate.epub", false);
+  testEncryptedChapter(argv[1], argv[2], "encrypted.epub", true);
+  testEncryptedChapter(argv[1], argv[2], "encrypted_deflate.epub", false);
   testEncryptedManifestGate(argv[1], argv[2]);
   std::printf("%d checks, %d failed\n", checksRun, checksFailed);
   return checksFailed == 0 ? 0 : 1;

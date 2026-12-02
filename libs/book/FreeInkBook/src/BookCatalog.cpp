@@ -26,8 +26,10 @@ namespace {
 // v2: added the stored stylesheet section (compacted CssRule array), so open()
 // never re-parses CSS from the container. v3: stores the encrypted-content
 // flag and per-entry decryption metadata; a cached catalog built with a key
-// must not be reopened through a raw source. Older files read as Stale.
-constexpr uint32_t kCatalogVersion = 3;
+// must not be reopened through a raw source. v4: the metadata moved into the
+// entry records themselves so entries can be read with the right method and
+// plaintext length. Older files read as Stale.
+constexpr uint32_t kCatalogVersion = 4;
 constexpr uint32_t kMagic = 0x43424946u;  // 'F''I''B''C' little-endian
 constexpr uint32_t kNoOffset = 0xFFFFFFFFu;
 constexpr uint16_t kNoSpine16 = 0xFFFFu;
@@ -42,10 +44,13 @@ struct EntryRec {  // on-SD full entry record, indexed by hash-table row
   uint32_t localHeaderOffset;
   uint32_t compressedSize;
   uint32_t uncompressedSize;
-  uint16_t method;
+  uint16_t method;          // ZIP member method
+  uint16_t contentMethod;   // manifest method for encrypted entries
+  uint32_t plaintextSize;   // manifest OriginalLength
   uint16_t reserved;
+  uint16_t pad;
 };
-static_assert(sizeof(EntryRec) == 16, "catalog entry record layout");
+static_assert(sizeof(EntryRec) == 24, "catalog entry record layout");
 
 struct TocRec {
   uint32_t titleOffset;
@@ -1064,7 +1069,7 @@ BookStatus BookCatalog::build(BookSource& source, CacheStorage& cache, Arena& sc
   }
   const uint32_t titlePoolSize = writer.offset() - titlePoolOff;
 
-  // Section 3: full entry records (16 B each, hash-table row order).
+  // Section 3: full entry records (24 B each, hash-table row order).
   const uint32_t entryRecordsOff = writer.offset();
   for (uint16_t i = 0; i < entryCount; ++i) {
     EntryRec rec;
@@ -1072,7 +1077,10 @@ BookStatus BookCatalog::build(BookSource& source, CacheStorage& cache, Arena& sc
     rec.compressedSize = entries[i].compressedSize;
     rec.uncompressedSize = entries[i].uncompressedSize;
     rec.method = entries[i].method;
-    rec.reserved = 0;
+    rec.contentMethod = entries[i].contentMethod;
+    rec.plaintextSize = entries[i].plaintextSize;
+    rec.reserved = entries[i].reserved;
+    rec.pad = 0;
     if (!writer.write(&rec, sizeof(rec))) break;
   }
 
@@ -1449,9 +1457,9 @@ BookStatus BookCatalog::readEntryRecord(const uint32_t entryIndex, ZipEntry* out
   out->uncompressedSize = rec.uncompressedSize;
   out->localHeaderOffset = rec.localHeaderOffset;
   out->method = rec.method;
-  out->plaintextSize = 0;
-  out->contentMethod = kContentMethodNone;
-  out->reserved = 0;
+  out->plaintextSize = rec.plaintextSize;
+  out->contentMethod = rec.contentMethod;
+  out->reserved = rec.reserved;
   return BookStatus::Ok;
 }
 
