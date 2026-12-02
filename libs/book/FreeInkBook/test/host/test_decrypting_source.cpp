@@ -232,6 +232,15 @@ void testEncryptedManifestGate(const char* fixtures, const char* cacheDir) {
     Arena scratch(scratchBuf, sizeof(scratchBuf));
     CHECK_EQ(static_cast<int>(BookCatalog::build(decrypted, cache, scratch)), static_cast<int>(BookStatus::Ok));
   }
+  // The cache was built through a decrypting source: a raw reopen must fail
+  // closed even though the container fingerprint still matches.
+  {
+    Arena rawBookArena(bookBuf, sizeof(bookBuf));
+    Arena rawScratch(scratchBuf, sizeof(scratchBuf));
+    BookCatalog rawCatalog;
+    CHECK_EQ(static_cast<int>(rawCatalog.open(raw, cache, rawBookArena, rawScratch)),
+             static_cast<int>(BookStatus::Encrypted));
+  }
   Arena bookArena(bookBuf, sizeof(bookBuf));
   Arena scratch(scratchBuf, sizeof(scratchBuf));
   BookCatalog catalog;
