@@ -132,6 +132,11 @@ bool ProtectedBook::enumerateCipherRegions(ByteSource& source, CipherRegionFn fn
     if (entry.compressedSize < 32 || (entry.compressedSize - 16) % 16 != 0) return false;
     uint64_t offset = 0;
     if (!zip_.dataOffset(source, entry, &offset)) return false;
+    // A readable local header does not prove the payload is complete. Reject
+    // the whole enumeration when IV | ciphertext runs past the source end;
+    // callers must never hand an out-of-bounds range to the decrypt callback.
+    const uint64_t size = source.size();
+    if (offset > size || static_cast<uint64_t>(entry.compressedSize) > size - offset) return false;
     CipherRegion region;
     region.ivOffset = offset;
     region.cipherBytes = entry.compressedSize - 16;

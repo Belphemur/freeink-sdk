@@ -112,6 +112,19 @@ void collectRegion(void* ctx, const CipherRegion& region) {
   static_cast<std::vector<CipherRegion>*>(ctx)->push_back(region);
 }
 
+// Same bytes, smaller reported source size: models a truncated SD file whose
+// local headers and central directory still parse.
+struct SizeLimitedSource : freeink::content::ByteSource {
+  explicit SizeLimitedSource(Source& source, uint64_t sizeLimit) : base(&source), limit(sizeLimit) {}
+  Source* base;
+  uint64_t limit;
+  uint64_t size() const override { return limit; }
+  int32_t readAt(uint64_t offset, void* dst, uint32_t len) override {
+    if (offset >= limit || len > limit - offset) return -1;
+    return base->readAt(offset, dst, len);
+  }
+};
+
 int main() {
   const std::string xml =
       "<?xml version=\"1.0\"?><encryption xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">" +
@@ -159,6 +172,21 @@ int main() {
     }
   }
   assert(counted[0] == 1 && counted[1] == 1 && counted[2] == 1);
+
+  // Truncated payloads are rejected before any cipher range is emitted.
+  uint64_t lastBlobEnd = 0;
+  for (const CipherRegion& region : regions) {
+    const uint64_t end = region.ivOffset + 16 + region.cipherBytes;
+    if (end > lastBlobEnd) lastBlobEnd = end;
+  }
+  SizeLimitedSource exact(src, lastBlobEnd);
+  std::vector<CipherRegion> exactRegions;
+  assert(book.enumerateCipherRegions(exact, collectRegion, &exactRegions));
+  assert(exactRegions.size() == 3);
+  SizeLimitedSource shortByOne(src, lastBlobEnd - 1);
+  std::vector<CipherRegion> shortRegions;
+  assert(!book.enumerateCipherRegions(shortByOne, collectRegion, &shortRegions));
+  assert(shortRegions.empty());
 
   // XML permits whitespace around '=' in every attribute.
   std::string spacedXml = xml;
