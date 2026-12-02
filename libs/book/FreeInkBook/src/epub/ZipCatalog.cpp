@@ -194,6 +194,9 @@ BookStatus ZipCatalog::open(BookSource& source, Arena& arena) {
     entry.compressedSize = compressedSize;
     entry.uncompressedSize = uncompressedSize;
     entry.localHeaderOffset = localOffset;
+    entry.plaintextSize = 0;
+    entry.contentMethod = kContentMethodNone;
+    entry.reserved = 0;
   }
 
   entries_ = entries;
@@ -219,6 +222,20 @@ const ZipEntry* ZipCatalog::findByHash(const uint32_t nameHash) const {
   return nullptr;
 }
 
+size_t ZipCatalog::applyContentEncryption(const ContentEncryptionInfo* info, size_t count) {
+  size_t applied = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const ZipEntry* entry = findByHash(info[i].nameHash);
+    if (entry == nullptr) continue;
+    ZipEntry* mutableEntry = const_cast<ZipEntry*>(entry);
+    mutableEntry->plaintextSize = info[i].plaintextSize;
+    mutableEntry->contentMethod = info[i].method;
+    mutableEntry->reserved = info[i].reserved;
+    ++applied;
+  }
+  return applied;
+}
+
 BookStatus ZipEntryReader::open(BookSource& source, const ZipEntry& entry, Arena& scratch) {
   source_ = &source;
   opened_ = false;
@@ -230,6 +247,21 @@ BookStatus ZipEntryReader::open(BookSource& source, const ZipEntry& entry, Arena
   decompressor_ = nullptr;
   window_ = nullptr;
   inBuf_ = nullptr;
+
+  // An encrypted entry's ZIP member is IV | ciphertext | PKCS#7 padding.
+  // The firmware callback maps the first plaintext byte onto the IV offset
+  // (raw offsets and size never move), so the entry reader must consume only
+  // ciphertext bytes and cap output at the manifest's OriginalLength.
+  const bool encrypted = entry.contentMethod != kContentMethodNone;
+  if (encrypted) {
+    if (entry.contentMethod != kMethodStored && entry.contentMethod != kMethodDeflate) {
+      return BookStatus::Unsupported;
+    }
+    if (entry.compressedSize < 17) return BookStatus::Truncated;
+    entry_.method = entry.contentMethod;
+    entry_.compressedSize -= 16;  // drop the IV, not the ciphertext
+    if (entry.plaintextSize != 0) entry_.uncompressedSize = entry.plaintextSize;
+  }
 
   // Raw (headerless) synthetic entries — see rawEntry(): the source IS the
   // stored data, starting at offset 0.
@@ -254,21 +286,23 @@ BookStatus ZipEntryReader::open(BookSource& source, const ZipEntry& entry, Arena
   const uint16_t extraLen = le16(local + 28);
   dataOffset_ = static_cast<uint64_t>(entry.localHeaderOffset) + sizeof(local) + nameLen + extraLen;
 
-  if (entry.method == kMethodStored) {
-    if (entry.compressedSize != entry.uncompressedSize) return BookStatus::Truncated;
+  if (entry_.method == kMethodStored) {
+    if (!encrypted && entry.compressedSize != entry.uncompressedSize) return BookStatus::Truncated;
     opened_ = true;
     return BookStatus::Ok;
   }
-  if (entry.method != kMethodDeflate) return BookStatus::Unsupported;
+  if (entry_.method != kMethodDeflate) return BookStatus::Unsupported;
 
   // Cap decoded output at min(declared uncompressedSize, the maximum output
   // explainable by the declared compressed size). Both central-directory
   // fields are attacker-controlled; the expansion ratio makes a huge declared
   // uncompressedSize harmless, and a huge declared compressedSize is bounded
   // by the finite source (readAt fails at EOF).
-  uint64_t outputLimit = entry.compressedSize * kDeflateMaxExpansion + kDeflateOutputSlack;
+  // `entry_` holds the effective (post-IV, manifest-plaintext) sizes.
+  uint64_t outputLimit =
+      static_cast<uint64_t>(entry_.compressedSize) * kDeflateMaxExpansion + kDeflateOutputSlack;
   if (outputLimit > UINT32_MAX) outputLimit = UINT32_MAX;
-  if (outputLimit > entry.uncompressedSize) outputLimit = entry.uncompressedSize;
+  if (outputLimit > entry_.uncompressedSize) outputLimit = entry_.uncompressedSize;
   inflateOutputLimit_ = static_cast<uint32_t>(outputLimit);
 
   decompressor_ = scratch.alloc(sizeof(tinfl_decompressor), alignof(uint64_t));

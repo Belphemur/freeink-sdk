@@ -201,6 +201,215 @@ void testDecryptWindows() {
   CHECK_EQ(ctx.calls, beforeFailedCalls);  // raw I/O failure never reaches the callback
 }
 
+// Minimal AES-128 block decryptor for the host-only firmware stand-in. The
+// SDK contains no crypto; the fixture is encrypted by openssl in run.sh and
+// this callback mimics the firmware bridge's CBC window mapping.
+struct Aes128 {
+  uint8_t roundKeys[176] = {};
+  uint8_t sbox[256] = {};
+  uint8_t inverse[256] = {};
+
+  static uint8_t mul(uint8_t a, uint8_t b) {
+    uint8_t out = 0;
+    for (int i = 0; i < 8; ++i) {
+      if ((b & 1) != 0) out ^= a;
+      const uint8_t carry = static_cast<uint8_t>(a & 0x80) != 0 ? 0x1Bu : 0u;
+      a = static_cast<uint8_t>((a << 1) ^ carry);
+      b = static_cast<uint8_t>(b >> 1);
+    }
+    return out;
+  }
+  static uint8_t rot8(uint8_t x, int n) {
+    return static_cast<uint8_t>((x << n) | (x >> (8 - n)));
+  }
+
+  explicit Aes128(const uint8_t key[16]) {
+    for (unsigned x = 0; x < 256; ++x) {
+      uint8_t inv = 0;  // zero maps to 0x63 through the affine transform
+      if (x != 0) {
+        inv = 1;  // in GF(2^8), x^254 is the multiplicative inverse
+        for (int i = 0; i < 254; ++i) inv = mul(inv, x);
+      }
+      const uint8_t s = static_cast<uint8_t>(inv ^ rot8(inv, 1) ^ rot8(inv, 2) ^ rot8(inv, 3) ^
+                                             rot8(inv, 4) ^ 0x63u);
+      sbox[x] = s;
+      inverse[s] = static_cast<uint8_t>(x);
+    }
+    for (int i = 0; i < 16; ++i) roundKeys[i] = key[i];
+    uint8_t rcon = 1;
+    for (int i = 4; i < 44; ++i) {
+      uint8_t temp[4];
+      for (int j = 0; j < 4; ++j) temp[j] = roundKeys[(i - 1) * 4 + j];
+      if (i % 4 == 0) {
+        // RotWord + SubWord: copy first, the substitution overwrites temp.
+        const uint8_t r0 = temp[0], r1 = temp[1], r2 = temp[2], r3 = temp[3];
+        temp[0] = sbox[r1];
+        temp[1] = sbox[r2];
+        temp[2] = sbox[r3];
+        temp[3] = sbox[r0];
+        temp[0] = static_cast<uint8_t>(temp[0] ^ rcon);
+        rcon = mul(rcon, 2);
+      }
+      for (int j = 0; j < 4; ++j) {
+        roundKeys[i * 4 + j] =
+            static_cast<uint8_t>(roundKeys[(i - 4) * 4 + j] ^ temp[j]);
+      }
+    }
+  }
+
+  void decryptBlock(const uint8_t in[16], uint8_t out[16]) const {
+    for (int i = 0; i < 16; ++i) out[i] = static_cast<uint8_t>(in[i] ^ roundKeys[160 + i]);
+    for (int round = 9; round >= 1; --round) {
+      uint8_t t[16];
+      for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+          t[r + 4 * c] = out[r + 4 * ((c - r + 4) % 4)];
+        }
+      }
+      for (int i = 0; i < 16; ++i) t[i] = inverse[t[i]];
+      for (int i = 0; i < 16; ++i) t[i] = static_cast<uint8_t>(t[i] ^ roundKeys[round * 16 + i]);
+      for (int c = 0; c < 4; ++c) {
+        const uint8_t* s = t + 4 * c;
+        const uint8_t a0 = s[0], a1 = s[1], a2 = s[2], a3 = s[3];
+        out[4 * c + 0] = static_cast<uint8_t>(mul(a0, 14) ^ mul(a1, 11) ^ mul(a2, 13) ^ mul(a3, 9));
+        out[4 * c + 1] = static_cast<uint8_t>(mul(a0, 9) ^ mul(a1, 14) ^ mul(a2, 11) ^ mul(a3, 13));
+        out[4 * c + 2] = static_cast<uint8_t>(mul(a0, 13) ^ mul(a1, 9) ^ mul(a2, 14) ^ mul(a3, 11));
+        out[4 * c + 3] = static_cast<uint8_t>(mul(a0, 11) ^ mul(a1, 13) ^ mul(a2, 9) ^ mul(a3, 14));
+      }
+    }
+    uint8_t t[16];
+    for (int r = 0; r < 4; ++r) {
+      for (int c = 0; c < 4; ++c) t[r + 4 * c] = out[r + 4 * ((c - r + 4) % 4)];
+    }
+    for (int i = 0; i < 16; ++i) out[i] = static_cast<uint8_t>(inverse[t[i]] ^ roundKeys[i]);
+  }
+};
+
+struct AesCtx {
+  RawSource* raw = nullptr;
+  uint64_t ivOffset = 0;
+  uint32_t blobBytes = 0;
+  Aes128* aes = nullptr;
+  int calls = 0;
+  uint64_t maxEnd = 0;
+};
+
+bool aesDecrypt(void* opaque, uint64_t offset, uint32_t len, uint8_t* buf) {
+  auto* ctx = static_cast<AesCtx*>(opaque);
+  ++ctx->calls;
+  if (len == 0 || ctx->raw == nullptr || ctx->aes == nullptr) return true;
+  const uint64_t base = ctx->ivOffset;
+  const uint64_t plainEnd = base + ctx->blobBytes - 16;
+  uint64_t end = offset + len;
+  if (end > plainEnd) end = plainEnd;
+  if (end > ctx->maxEnd) ctx->maxEnd = end;
+  if (end <= base || offset >= plainEnd) return true;
+  const uint64_t first = offset <= base ? 0u : (offset - base) / 16;
+  const uint64_t last = (end - base + 15) / 16;
+  for (uint64_t k = first; k < last; ++k) {
+    uint8_t prev[16] = {};
+    uint8_t cipher[16] = {};
+    uint8_t plain[16] = {};
+    if (ctx->raw->readAt(base + 16 * k, prev, sizeof(prev)) != 16) return false;
+    if (ctx->raw->readAt(base + 16 * (k + 1), cipher, sizeof(cipher)) != 16) return false;
+    ctx->aes->decryptBlock(cipher, plain);
+    for (int i = 0; i < 16; ++i) plain[i] = static_cast<uint8_t>(plain[i] ^ prev[i]);
+    const uint64_t blockStart = base + 16 * k;
+    const uint64_t from = offset > blockStart ? offset : blockStart;
+    const uint64_t to = end < blockStart + 16 ? end : blockStart + 16;
+    for (uint64_t p = from; p < to; ++p) buf[p - offset] = plain[p - blockStart];
+  }
+  return true;
+}
+
+uint16_t le16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+
+uint64_t dataOffsetOf(RawSource& raw, const ZipEntry& entry) {
+  uint8_t local[30] = {};
+  if (raw.readAt(entry.localHeaderOffset, local, sizeof(local)) != 30) return 0;
+  return static_cast<uint64_t>(entry.localHeaderOffset) + sizeof(local) + le16(local + 26) +
+         le16(local + 28);
+}
+
+void testEncryptedChapter(const char* fixtures, const char* name, bool storedPlaintext) {
+  RawSource raw;
+  CHECK(raw.load(fixture(fixtures, name)));
+  RawSource expected;
+  CHECK(expected.load(fixture(fixtures, "ch2_plain.xhtml")));
+
+  char catalogArenaBuf[64 * 1024] = {};
+  Arena catalogArena(catalogArenaBuf, sizeof(catalogArenaBuf));
+  ZipCatalog zip;
+  CHECK_EQ(static_cast<int>(zip.open(raw, catalogArena)), static_cast<int>(BookStatus::Ok));
+  const ZipEntry* entry = zip.find("OEBPS/text/ch2.xhtml");
+  CHECK(entry != nullptr);
+  if (entry == nullptr) return;
+  CHECK_EQ(entry->method, 0u);  // ZIP member is deliberately stored
+
+  {
+    const uint8_t k[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const uint8_t c[16] = {0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
+                           0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a};
+    const uint8_t plain[16] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                               0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+    Aes128 probe(k);
+    uint8_t out[16] = {};
+    probe.decryptBlock(c, out);  // FIPS-197 known-answer test
+    CHECK(std::memcmp(out, plain, sizeof(out)) == 0);
+  }
+  Aes128 aes(reinterpret_cast<const uint8_t*>("\x00\x11\x22\x33\x44\x55\x66\x77"
+                                              "\x88\x99\xaa\xbb\xcc\xdd\xee\xff"));
+  AesCtx ctx;
+  ctx.raw = &raw;
+  ctx.ivOffset = dataOffsetOf(raw, *entry);
+  ctx.blobBytes = entry->compressedSize;
+  ctx.aes = &aes;
+  DecryptingBookSource decrypted(raw, aesDecrypt, &ctx);
+
+  uint8_t bookBuf[64 * 1024] = {};
+  uint8_t scratchBuf[256 * 1024] = {};
+  Arena bookArena(bookBuf, sizeof(bookBuf));
+  Arena scratch(scratchBuf, sizeof(scratchBuf));
+  Book book;
+  CHECK_EQ(static_cast<int>(book.open(decrypted, bookArena, scratch)), static_cast<int>(BookStatus::Ok));
+  const ZipEntry* decodedEntry = book.zip().find("OEBPS/text/ch2.xhtml");
+  CHECK(decodedEntry != nullptr);
+  if (decodedEntry != nullptr) {
+    CHECK_EQ(decodedEntry->contentMethod, storedPlaintext ? 0u : 8u);
+    CHECK_EQ(decodedEntry->plaintextSize, expected.bytes.size());
+  }
+  const ManifestItem* chapter = nullptr;
+  for (size_t i = 0; i < book.manifestCount(); ++i) {
+    const ManifestItem* item = book.manifestItem(i);
+    if (item != nullptr && std::strcmp(item->href, "OEBPS/text/ch2.xhtml") == 0) chapter = item;
+  }
+  CHECK(chapter != nullptr);
+  if (chapter == nullptr) return;
+  const size_t marked = scratch.mark();
+  ZipEntryReader reader;
+  CHECK_EQ(static_cast<int>(book.openItem(*chapter, &reader, scratch)), static_cast<int>(BookStatus::Ok));
+  CHECK_EQ(reader.entry()->method, storedPlaintext ? 0u : 8u);
+  std::vector<uint8_t> output;
+  uint8_t chunk[1021];
+  for (;;) {
+    const int32_t n = reader.read(chunk, sizeof(chunk));
+    CHECK(n >= 0);
+    if (n <= 0) break;
+    output.insert(output.end(), chunk, chunk + n);
+    CHECK(output.size() <= expected.bytes.size() + 16);
+  }
+  CHECK_EQ(output.size(), expected.bytes.size());
+  CHECK(output == expected.bytes);
+  scratch.release(marked);
+  CHECK(ctx.calls > 0);
+  if (storedPlaintext) {
+    // A stored plaintext must never expose the IV or PKCS#7 padding.
+    // The callback may decrypt whole AES blocks internally, but must never
+    // reach past the ciphertext's last block.
+    CHECK(ctx.maxEnd <= ctx.ivOffset + ((expected.bytes.size() + 15) / 16) * 16);
+  }
+}
+
 void testEncryptedManifestGate(const char* fixtures, const char* cacheDir) {
   RawSource raw;
   CHECK(raw.load(fixture(fixtures, "encrypted.epub")));
@@ -257,6 +466,8 @@ int main(int argc, char** argv) {
   }
   testPassThrough(argv[1]);
   testDecryptWindows();
+  testEncryptedChapter(argv[1], "encrypted.epub", true);
+  testEncryptedChapter(argv[1], "encrypted_deflate.epub", false);
   testEncryptedManifestGate(argv[1], argv[2]);
   std::printf("%d checks, %d failed\n", checksRun, checksFailed);
   return checksFailed == 0 ? 0 : 1;

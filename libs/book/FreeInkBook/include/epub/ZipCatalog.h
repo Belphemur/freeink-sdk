@@ -34,6 +34,26 @@ struct ZipEntry {
   // NSDMIs. Every construction/deserialization site assigns method
   // explicitly.
   uint16_t method;  // 0 = stored, 8 = deflate
+  // Encrypted-content metadata from META-INF/encryption.xml. Plain entries
+  // carry kContentMethodNone and a zero plaintextSize. For protected entries
+  // the ZIP member holds IV | ciphertext | padding, while the reader must
+  // deliver (and, for Method=8, inflate) only the manifest's plaintext.
+  uint32_t plaintextSize;  // Compression OriginalLength; 0 = unknown
+  uint16_t contentMethod;  // kContentMethodNone for plain entries
+  uint16_t reserved;
+};
+
+// Sentinel for ZipEntry::contentMethod -- this entry is not encrypted.
+constexpr uint16_t kContentMethodNone = 0xFFFFu;
+
+// One encrypted entry from META-INF/encryption.xml, keyed by the container
+// path hash so both the in-RAM catalog and the SD-backed catalog can apply
+// it without retaining manifest strings.
+struct ContentEncryptionInfo {
+  uint32_t nameHash;
+  uint32_t plaintextSize;
+  uint16_t method;  // 0 = stored plaintext, 8 = deflated plaintext
+  uint16_t reserved;
 };
 
 // find()/findByHash() are virtual so an SD-backed catalog (BookCatalog) can
@@ -56,6 +76,10 @@ class ZipCatalog {
   BookSource* source() const { return source_; }
 
   static uint32_t hashPath(const char* path);
+
+  // Applies manifest encryption metadata to the in-RAM entry table. Returns
+  // the number of entries updated; unknown hashes are ignored.
+  size_t applyContentEncryption(const ContentEncryptionInfo* info, size_t count);
 
   // Locates the end-of-central-directory record -- shared by open() and the
   // container fingerprint that keys the SD-backed catalog.
@@ -90,6 +114,9 @@ class ZipEntryReader {
     e.uncompressedSize = size;
     e.localHeaderOffset = kRawHeaderOffset;
     e.method = 0;  // stored
+    e.plaintextSize = 0;
+    e.contentMethod = kContentMethodNone;
+    e.reserved = 0;
     return e;
   }
 

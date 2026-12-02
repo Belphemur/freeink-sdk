@@ -167,6 +167,9 @@ struct BuildEntry {
   uint32_t uncompressedSize;
   uint16_t method;
   uint16_t pad;
+  uint32_t plaintextSize;   // encryption.xml OriginalLength (0 = unknown)
+  uint16_t contentMethod;   // kContentMethodNone for plain entries
+  uint16_t reserved;
 };
 
 int cmpBuildEntry(const void* a, const void* b) {
@@ -278,6 +281,9 @@ BookStatus scanCentralDirectory(BookSource& source, Arena& scratch, BuildEntry**
     e.uncompressedSize = le32(hdr + 24);
     e.localHeaderOffset = le32(hdr + 42);
     e.pad = 0;
+    e.plaintextSize = 0;
+    e.contentMethod = kContentMethodNone;
+    e.reserved = 0;
     e.nameHash = 2166136261u;  // FNV-1a basis, matches ZipCatalog::hashPath
     if (!reader.readHashed(nameLen, &e.nameHash)) {
       scratch.release(marked);
@@ -320,7 +326,21 @@ ZipEntry toZipEntry(const BuildEntry& e) {
   z.uncompressedSize = e.uncompressedSize;
   z.localHeaderOffset = e.localHeaderOffset;
   z.method = e.method;
+  z.plaintextSize = e.plaintextSize;
+  z.contentMethod = e.contentMethod;
+  z.reserved = e.reserved;
   return z;
+}
+
+void applyContentEncryption(BuildEntry* entries, size_t count, const ContentEncryptionInfo* info,
+                            size_t infoCount) {
+  for (size_t i = 0; i < infoCount; ++i) {
+    const int row = findBuildEntry(entries, static_cast<uint16_t>(count), info[i].nameHash);
+    if (row < 0) continue;
+    entries[row].plaintextSize = info[i].plaintextSize;
+    entries[row].contentMethod = info[i].method;
+    entries[row].reserved = info[i].reserved;
+  }
 }
 
 // First spine slot referencing `entryIdx`, or kNoSpine16.
@@ -815,14 +835,18 @@ BookStatus BookCatalog::build(BookSource& source, CacheStorage& cache, Arena& sc
     const int encRow =
         findBuildEntry(entries, entryCount, ZipCatalog::hashPath("META-INF/encryption.xml"));
     if (encRow >= 0) {
-      xmlutil::EncryptionScan scan;
+      ContentEncryptionInfo* encInfo = scratch.allocArray<ContentEncryptionInfo>(entryCount);
+      if (entryCount != 0 && encInfo == nullptr) return BookStatus::OutOfMemory;
+      xmlutil::EncryptionScan scan(encInfo, entryCount);
       const ZipEntry encEntry = toZipEntry(entries[encRow]);
       const size_t marked = parse.mark();
       const BookStatus encStatus = XmlSax::parseEntry(source, encEntry, parse, scan);
       parse.release(marked);
-      if (encStatus != BookStatus::Ok || (scan.contentEncrypted && !source.decryptsContent()))
+      if (encStatus != BookStatus::Ok || (scan.contentEncrypted && !source.decryptsContent()) ||
+          scan.overflow)
         return BookStatus::Encrypted;
       requiresDecryption = scan.contentEncrypted;
+      applyContentEncryption(entries, entryCount, encInfo, scan.count);
     }
   }
 
@@ -1425,6 +1449,9 @@ BookStatus BookCatalog::readEntryRecord(const uint32_t entryIndex, ZipEntry* out
   out->uncompressedSize = rec.uncompressedSize;
   out->localHeaderOffset = rec.localHeaderOffset;
   out->method = rec.method;
+  out->plaintextSize = 0;
+  out->contentMethod = kContentMethodNone;
+  out->reserved = 0;
   return BookStatus::Ok;
 }
 

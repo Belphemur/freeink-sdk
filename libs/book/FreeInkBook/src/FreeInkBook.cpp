@@ -40,14 +40,20 @@ BookStatus Book::open(BookSource& source, Arena& bookArena, Arena& scratch) {
 
   const ZipEntry* encryption = zip_.find("META-INF/encryption.xml");
   if (encryption != nullptr) {
-    EncryptionScan scan;
+    ContentEncryptionInfo* encInfo =
+        zip_.entryCount() != 0 ? bookArena.allocArray<ContentEncryptionInfo>(zip_.entryCount()) : nullptr;
+    if (zip_.entryCount() != 0 && encInfo == nullptr) return BookStatus::OutOfMemory;
+    EncryptionScan scan(encInfo, zip_.entryCount());
     const size_t encMark = scratch.mark();
     const BookStatus encStatus = XmlSax::parseEntry(source, *encryption, scratch, scan);
     scratch.release(encMark);
     // Unparseable encryption manifest: assume the worst rather than render
     // garbage.
-    if (encStatus != BookStatus::Ok || (scan.contentEncrypted && !source.decryptsContent()))
+    if (encStatus != BookStatus::Ok || (scan.contentEncrypted && !source.decryptsContent()) || scan.overflow)
       return BookStatus::Encrypted;
+    // The firmware bridge only decrypts raw windows; the manifest's plaintext
+    // length and compression method travel to the entry reader here.
+    zip_.applyContentEncryption(encInfo, scan.count);
   }
 
   const ZipEntry* container = zip_.find("META-INF/container.xml");
