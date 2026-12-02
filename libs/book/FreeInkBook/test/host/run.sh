@@ -74,6 +74,70 @@ python3 ../fixtures/gen_stored_epub.py "$BUILD_DIR/fixtures/minimal" \
 ls "$BUILD_DIR/fixtures/minimal/OEBPS/images/pattern_512.jpg" >/dev/null 2>&1 \
   || echo "note: pattern_512.jpg absent — testJpegScaleArenaRetry will skip"
 
+# Genuinely encrypted twins: AES-128-CBC (openssl CLI) over the chapter
+# plaintext, with the IV stored in the ZIP member and PKCS#7 padding in the
+# ciphertext. `encrypted.epub` declares Method="0" (stored plaintext) and
+# keeps the ZIP member stored, so the reader must stop at OriginalLength.
+# `encrypted_deflate.epub` declares Method="8" but also stores the ZIP
+# member: the manifest, not the ZIP method, decides whether to inflate.
+ENCRYPTED_STAGE="$BUILD_DIR/fixtures/encrypted"
+cp -R "$BUILD_DIR/fixtures/minimal" "$ENCRYPTED_STAGE"
+python3 - "$ENCRYPTED_STAGE" "$BUILD_DIR/fixtures" <<'PYEOF2'
+import os, subprocess, sys, zipfile, zlib
+
+stage, fixtures = sys.argv[1:3]
+key = bytes.fromhex("00112233445566778899aabbccddeeff")
+iv = bytes.fromhex("0102030405060708090a0b0c0d0e0f10")
+chapter = "OEBPS/text/ch2.xhtml"
+plain = open(os.path.join(stage, chapter), "rb").read()
+open(os.path.join(fixtures, "ch2_plain.xhtml"), "wb").write(plain)
+
+def encrypt(data):
+    pad = 16 - len(data) % 16
+    padded = data + bytes([pad]) * pad
+    out = subprocess.run(
+        ["openssl", "enc", "-aes-128-cbc", "-K", key.hex(), "-iv", iv.hex(), "-nopad"],
+        input=padded, stdout=subprocess.PIPE, check=True).stdout
+    assert len(out) == len(padded)
+    return iv + out
+
+def raw_deflate(data):
+    compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
+    return compressor.compress(data) + compressor.flush()
+
+def manifest(method):
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<EncryptedData>'
+        '<EncryptionMethod Algorithm="http://www.idpf.org/2007/crypto#aes128-cbc"/>'
+        '<CipherReference URI="%s"/>'
+        '<EncryptionProperties><EncryptionProperty>'
+        '<Compression xmlns="http://www.idpf.org/2016/encryption#" Method="%d" OriginalLength="%d"/>'
+        '</EncryptionProperty></EncryptionProperties>'
+        '</EncryptedData></encryption>' % (chapter, method, len(plain))).encode()
+
+def build(name, method, blob):
+    xml = manifest(method)
+    os.makedirs(os.path.join(stage, "META-INF"), exist_ok=True)
+    with open(os.path.join(stage, "META-INF/encryption.xml"), "wb") as f:
+        f.write(xml)
+    with zipfile.ZipFile(os.path.join(fixtures, name), "w") as z:
+        z.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        for base, dirs, files in os.walk(stage):
+            dirs.sort()
+            for fn in sorted(files):
+                rel = os.path.relpath(os.path.join(base, fn), stage).replace(os.sep, "/")
+                if rel == "mimetype":
+                    continue
+                data = blob if rel == chapter else (xml if rel == "META-INF/encryption.xml"
+                                                    else open(os.path.join(base, fn), "rb").read())
+                z.writestr(rel, data, compress_type=zipfile.ZIP_STORED)
+
+build("encrypted.epub", 0, encrypt(plain))
+build("encrypted_deflate.epub", 8, encrypt(raw_deflate(plain)))
+PYEOF2
+
 # Real-fixture JPEG pages (committed under ../fixtures/images) for the
 # JPEGDEC front-end parity test. Stored entries so the render needs no
 # 32 KB inflate window; skipped when the fixtures are absent.
@@ -232,6 +296,10 @@ c++ -std=c++17 -Wall -Wextra -Werror $INCLUDES \
   $CORE_SRCS test_deflate_robustness.cpp "$BUILD_DIR"/obj/*.o $LD_LIBS \
   -o "$BUILD_DIR/test_deflate_robustness"
 
+c++ -std=c++17 -Wall -Wextra -Werror $INCLUDES \
+  $CORE_SRCS test_decrypting_source.cpp "$BUILD_DIR"/obj/*.o $LD_LIBS \
+  -o "$BUILD_DIR/test_decrypting_source"
+
 python3 ../../tools/hyphc.py ../../third_party/hyphen-patterns/hyph-en-us.pat.txt \
   "$BUILD_DIR/hyph-en-us.fibh"
 python3 ../../tools/hyphc.py ../fixtures/hyph-test-ru.pat.txt \
@@ -246,3 +314,4 @@ mkdir -p "$BUILD_DIR/cache"
 "$BUILD_DIR/test_font" "$BUILD_DIR/fixtures" ../fixtures/fonts/DejaVuSans.ttf
 "$BUILD_DIR/test_catalog" "$BUILD_DIR/fixtures" "$BUILD_DIR/cache"
 "$BUILD_DIR/test_deflate_robustness" "$BUILD_DIR/fixtures"
+"$BUILD_DIR/test_decrypting_source" "$BUILD_DIR/fixtures" "$BUILD_DIR/cache"

@@ -16,6 +16,11 @@ namespace content {
 
 using ContentChunkSink = bool (*)(void* context, const uint8_t* data, size_t size);
 
+// Same signature as FreeInkBook's DecryptingBookSource::DecryptFn: transforms
+// one raw source window in place. Kept here so the book library needs no
+// content-protection dependency. The context is owned by the decryptor.
+using ContentByteDecryptFn = bool (*)(void* ctx, uint64_t offset, uint32_t len, uint8_t* buf);
+
 // Provides streamed access to protected items of an opened container.
 class ContentDecryptor {
  public:
@@ -27,6 +32,11 @@ class ContentDecryptor {
   // buffering (no whole-entry allocation happens on this side).
   virtual bool decryptToSink(const std::string& itemPath, ContentChunkSink sink,
                              void* context) = 0;
+  // Optional byte-level view of the same key for engines reading raw ZIP
+  // windows. Null on implementations without that seam. Both pointers stay
+  // valid while this decryptor is alive.
+  virtual ContentByteDecryptFn byteDecryptFn() const { return nullptr; }
+  virtual void* byteDecryptContext() const { return nullptr; }
 };
 
 // Opens the protected read path for `epubPath` when the content is protected

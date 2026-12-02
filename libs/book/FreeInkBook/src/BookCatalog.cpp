@@ -24,9 +24,12 @@ using xmlutil::TextCapture;
 namespace {
 
 // v2: added the stored stylesheet section (compacted CssRule array), so open()
-// never re-parses CSS from the container. Existing v1 catalog.fibc files read
-// as Stale and rebuild.
-constexpr uint32_t kCatalogVersion = 2;
+// never re-parses CSS from the container. v3: stores the encrypted-content
+// flag and per-entry decryption metadata; a cached catalog built with a key
+// must not be reopened through a raw source. v4: the metadata moved into the
+// entry records themselves so entries can be read with the right method and
+// plaintext length. Older files read as Stale.
+constexpr uint32_t kCatalogVersion = 4;
 constexpr uint32_t kMagic = 0x43424946u;  // 'F''I''B''C' little-endian
 constexpr uint32_t kNoOffset = 0xFFFFFFFFu;
 constexpr uint16_t kNoSpine16 = 0xFFFFu;
@@ -41,10 +44,13 @@ struct EntryRec {  // on-SD full entry record, indexed by hash-table row
   uint32_t localHeaderOffset;
   uint32_t compressedSize;
   uint32_t uncompressedSize;
-  uint16_t method;
+  uint16_t method;          // ZIP member method
+  uint16_t contentMethod;   // manifest method for encrypted entries
+  uint32_t plaintextSize;   // manifest OriginalLength
   uint16_t reserved;
+  uint16_t pad;
 };
-static_assert(sizeof(EntryRec) == 16, "catalog entry record layout");
+static_assert(sizeof(EntryRec) == 24, "catalog entry record layout");
 
 struct TocRec {
   uint32_t titleOffset;
@@ -76,9 +82,10 @@ struct Footer {
   uint32_t cssRulesOff;      // file offset of the compacted stylesheet section
   uint32_t cssRuleCount;     // number of CssRule rows stored
   uint32_t cssContentHash;   // stylesheet content hash (feeds layout generation)
+  uint32_t requiresDecryption;  // 1 = built through a decrypting source
   uint32_t magic;
 };
-static_assert(sizeof(Footer) == 84, "catalog footer layout");
+static_assert(sizeof(Footer) == 88, "catalog footer layout");
 
 uint16_t le16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
 
@@ -165,6 +172,9 @@ struct BuildEntry {
   uint32_t uncompressedSize;
   uint16_t method;
   uint16_t pad;
+  uint32_t plaintextSize;   // encryption.xml OriginalLength (0 = unknown)
+  uint16_t contentMethod;   // kContentMethodNone for plain entries
+  uint16_t reserved;
 };
 
 int cmpBuildEntry(const void* a, const void* b) {
@@ -276,6 +286,9 @@ BookStatus scanCentralDirectory(BookSource& source, Arena& scratch, BuildEntry**
     e.uncompressedSize = le32(hdr + 24);
     e.localHeaderOffset = le32(hdr + 42);
     e.pad = 0;
+    e.plaintextSize = 0;
+    e.contentMethod = kContentMethodNone;
+    e.reserved = 0;
     e.nameHash = 2166136261u;  // FNV-1a basis, matches ZipCatalog::hashPath
     if (!reader.readHashed(nameLen, &e.nameHash)) {
       scratch.release(marked);
@@ -318,7 +331,21 @@ ZipEntry toZipEntry(const BuildEntry& e) {
   z.uncompressedSize = e.uncompressedSize;
   z.localHeaderOffset = e.localHeaderOffset;
   z.method = e.method;
+  z.plaintextSize = e.plaintextSize;
+  z.contentMethod = e.contentMethod;
+  z.reserved = e.reserved;
   return z;
+}
+
+void applyContentEncryption(BuildEntry* entries, size_t count, const ContentEncryptionInfo* info,
+                            size_t infoCount) {
+  for (size_t i = 0; i < infoCount; ++i) {
+    const int row = findBuildEntry(entries, static_cast<uint16_t>(count), info[i].nameHash);
+    if (row < 0) continue;
+    entries[row].plaintextSize = info[i].plaintextSize;
+    entries[row].contentMethod = info[i].method;
+    entries[row].reserved = info[i].reserved;
+  }
 }
 
 // First spine slot referencing `entryIdx`, or kNoSpine16.
@@ -805,17 +832,26 @@ BookStatus BookCatalog::build(BookSource& source, CacheStorage& cache, Arena& sc
   st = scanCentralDirectory(source, scratch, &entries, &entryCount);
   if (st != BookStatus::Ok) return st;
 
-  // DRM scan -- same policy as Book::open.
+  // DRM scan -- same policy as Book::open. Remember the verdict in the
+  // footer: open() only sees the cache fingerprint, so without this flag a
+  // catalog built with a key could be reopened through a raw source.
+  bool requiresDecryption = false;
   {
     const int encRow =
         findBuildEntry(entries, entryCount, ZipCatalog::hashPath("META-INF/encryption.xml"));
     if (encRow >= 0) {
-      xmlutil::EncryptionScan scan;
+      ContentEncryptionInfo* encInfo = scratch.allocArray<ContentEncryptionInfo>(entryCount);
+      if (entryCount != 0 && encInfo == nullptr) return BookStatus::OutOfMemory;
+      xmlutil::EncryptionScan scan(encInfo, entryCount);
       const ZipEntry encEntry = toZipEntry(entries[encRow]);
       const size_t marked = parse.mark();
       const BookStatus encStatus = XmlSax::parseEntry(source, encEntry, parse, scan);
       parse.release(marked);
-      if (encStatus != BookStatus::Ok || scan.contentEncrypted) return BookStatus::Encrypted;
+      if (encStatus != BookStatus::Ok || (scan.contentEncrypted && !source.decryptsContent()) ||
+          scan.overflow)
+        return BookStatus::Encrypted;
+      requiresDecryption = scan.contentEncrypted;
+      applyContentEncryption(entries, entryCount, encInfo, scan.count);
     }
   }
 
@@ -1033,7 +1069,7 @@ BookStatus BookCatalog::build(BookSource& source, CacheStorage& cache, Arena& sc
   }
   const uint32_t titlePoolSize = writer.offset() - titlePoolOff;
 
-  // Section 3: full entry records (16 B each, hash-table row order).
+  // Section 3: full entry records (24 B each, hash-table row order).
   const uint32_t entryRecordsOff = writer.offset();
   for (uint16_t i = 0; i < entryCount; ++i) {
     EntryRec rec;
@@ -1041,7 +1077,10 @@ BookStatus BookCatalog::build(BookSource& source, CacheStorage& cache, Arena& sc
     rec.compressedSize = entries[i].compressedSize;
     rec.uncompressedSize = entries[i].uncompressedSize;
     rec.method = entries[i].method;
-    rec.reserved = 0;
+    rec.contentMethod = entries[i].contentMethod;
+    rec.plaintextSize = entries[i].plaintextSize;
+    rec.reserved = entries[i].reserved;
+    rec.pad = 0;
     if (!writer.write(&rec, sizeof(rec))) break;
   }
 
@@ -1157,6 +1196,7 @@ BookStatus BookCatalog::build(BookSource& source, CacheStorage& cache, Arena& sc
   footer.cssRulesOff = cssRulesOff;
   footer.cssRuleCount = cssRuleCount;
   footer.cssContentHash = cssContentHash;
+  footer.requiresDecryption = requiresDecryption ? 1u : 0u;
   footer.magic = kMagic;
   writer.write(&footer, sizeof(footer));
 
@@ -1179,6 +1219,7 @@ BookStatus readFooter(CacheStorage& cache, Footer* out) {
     return BookStatus::IoError;
   }
   if (out->magic != kMagic || out->version != kCatalogVersion) return BookStatus::Stale;
+  if (out->requiresDecryption > 1u) return BookStatus::Stale;
   if (out->entryCount > 0xFFFFu || out->spineCount > 0xFFFEu) return BookStatus::Stale;
   if (out->metaSize > static_cast<uint64_t>(fileSize) ||
       out->metaOff > static_cast<uint64_t>(fileSize) - out->metaSize) {
@@ -1211,6 +1252,10 @@ BookStatus BookCatalog::open(BookSource& source, CacheStorage& cache, Arena& boo
   st = fingerprintContainer(source, scratch, &fingerprint);
   if (st != BookStatus::Ok) return st;
   if (fingerprint != footer.fingerprint) return BookStatus::Stale;
+  // A catalog built from a decrypting source contains plaintext metadata for
+  // protected entries. Reopening it with a raw source would hand encrypted
+  // ZIP bytes to layout/render; fail closed before touching the cache.
+  if (footer.requiresDecryption != 0 && !source.decryptsContent()) return BookStatus::Encrypted;
 
   // Resident tables.
   void* spineBuf = bookArena.alloc(footer.spineCount * sizeof(SpineRec), alignof(SpineRec));
@@ -1412,6 +1457,9 @@ BookStatus BookCatalog::readEntryRecord(const uint32_t entryIndex, ZipEntry* out
   out->uncompressedSize = rec.uncompressedSize;
   out->localHeaderOffset = rec.localHeaderOffset;
   out->method = rec.method;
+  out->plaintextSize = rec.plaintextSize;
+  out->contentMethod = rec.contentMethod;
+  out->reserved = rec.reserved;
   return BookStatus::Ok;
 }
 

@@ -49,6 +49,20 @@ class ProtectedBook {
   bool isEncrypted(const std::string& name) const;
   size_t decryptedSize(const std::string& name) const;
 
+  // Raw ciphertext window of one encrypted entry, for a host that decrypts
+  // byte ranges at the BookSource boundary instead of whole entries.
+  struct CipherRegion {
+    uint64_t ivOffset = 0;   // raw offset of the 16-byte IV
+    uint32_t cipherBytes = 0;  // ciphertext after the IV, multiple of 16
+    bool aes256 = false;
+  };
+  using CipherRegionFn = void (*)(void* ctx, const CipherRegion& region);
+
+  size_t encryptedEntryCount() const { return encryptedUriHashes_.size(); }
+  // Enumerates every encrypted entry's cipher range. No key material leaves
+  // this object; the callback belongs to the firmware-side bridge.
+  bool enumerateCipherRegions(ByteSource& source, CipherRegionFn fn, void* ctx) const;
+
   // Access + inflate one protected entry, streamed through the sink. The only
   // read path: callers own their buffering, so no whole-entry allocation can
   // hide in here.

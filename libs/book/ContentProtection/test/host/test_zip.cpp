@@ -19,6 +19,8 @@ void* operator new[](size_t size, const std::nothrow_t&) noexcept {
   return size <= allocationLimit ? std::malloc(size) : nullptr;
 }
 void operator delete[](void* ptr) noexcept { std::free(ptr); }
+// libstdc++ 15 requires the sized form too when a class-specific delete is replaced.
+void operator delete[](void* ptr, std::size_t) noexcept { std::free(ptr); }
 
 struct Source : freeink::content::ByteSource {
   std::vector<uint8_t> bytes;

@@ -124,6 +124,28 @@ size_t ProtectedBook::decryptedSize(const std::string& name) const {
   return entry ? entry->uncompressedSize : 0;
 }
 
+bool ProtectedBook::enumerateCipherRegions(ByteSource& source, CipherRegionFn fn, void* ctx) const {
+  for (size_t i = 0; i < zip_.count(); ++i) {
+    const ZipEntryInfo& entry = *zip_.entry(i);
+    if (!std::binary_search(encryptedUriHashes_.begin(), encryptedUriHashes_.end(), entry.nameHash)) continue;
+    // Same shape check as decryptEntryToSink: IV + whole AES blocks.
+    if (entry.compressedSize < 32 || (entry.compressedSize - 16) % 16 != 0) return false;
+    uint64_t offset = 0;
+    if (!zip_.dataOffset(source, entry, &offset)) return false;
+    // A readable local header does not prove the payload is complete. Reject
+    // the whole enumeration when IV | ciphertext runs past the source end;
+    // callers must never hand an out-of-bounds range to the decrypt callback.
+    const uint64_t size = source.size();
+    if (offset > size || static_cast<uint64_t>(entry.compressedSize) > size - offset) return false;
+    CipherRegion region;
+    region.ivOffset = offset;
+    region.cipherBytes = entry.compressedSize - 16;
+    region.aes256 = aes256_;
+    fn(ctx, region);
+  }
+  return true;
+}
+
 bool ProtectedBook::decryptEntryToSink(ByteSource& source, Crypto& crypto, const std::string& name,
                                        ContentChunkSink sink, void* context) {
   if (!hasKey_ || keyLen_ != (aes256_ ? 32u : 16u)) {

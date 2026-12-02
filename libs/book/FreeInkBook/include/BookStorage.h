@@ -25,6 +25,9 @@ class BookSource {
   virtual ~BookSource() = default;
   virtual int32_t readAt(uint64_t offset, void* dst, uint32_t len) = 0;
   virtual uint64_t size() const = 0;
+  // True when readAt() serves decoded content bytes. The encrypted-manifest
+  // gate stays closed for plain sources; adapters override this.
+  virtual bool decryptsContent() const { return false; }
 };
 
 // Writable store for one book's layout cache — flat file names inside a

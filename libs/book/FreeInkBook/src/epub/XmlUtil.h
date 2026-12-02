@@ -8,6 +8,7 @@
 // the local part of the qualified name.
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "epub/XmlSax.h"
@@ -102,17 +103,78 @@ struct TextCapture {
 // algorithms is actual content encryption and makes a book unreadable.
 class EncryptionScan : public XmlHandler {
  public:
+  // When `info` is non-null, records the per-entry compression metadata the
+  // decryption seam needs (manifest Method + OriginalLength). The caller
+  // owns the array and sizes it from the container's entry count.
+  explicit EncryptionScan(ContentEncryptionInfo* info = nullptr, size_t capacity = 0)
+      : info_(info), capacity_(capacity) {}
+
   void onStartElement(const char* name, const char** atts) override {
-    if (!localIs(name, "EncryptionMethod")) return;
-    for (int i = 0; atts != nullptr && atts[i] != nullptr; i += 2) {
-      if (!localIs(atts[i], "Algorithm")) continue;
-      const char* alg = atts[i + 1];
-      const bool fontObfuscation = strcmp(alg, "http://www.idpf.org/2008/embedding") == 0 ||
-                                   strcmp(alg, "http://ns.adobe.com/pdf/enc#RC") == 0;
-      if (!fontObfuscation) contentEncrypted = true;
+    if (localIs(name, "EncryptionMethod")) {
+      const char* alg = attrLocal(atts, "Algorithm");
+      if (alg != nullptr) {
+        const bool fontObfuscation = strcmp(alg, "http://www.idpf.org/2008/embedding") == 0 ||
+                                     strcmp(alg, "http://ns.adobe.com/pdf/enc#RC") == 0;
+        if (!fontObfuscation) contentEncrypted = true;
+      }
+      return;
+    }
+    if (localIs(name, "CipherReference")) {
+      const char* uri = attrLocal(atts, "URI");
+      haveUri_ = uri != nullptr && uri[0] != '\0';
+      if (haveUri_) uriHash_ = ZipCatalog::hashPath(uri);
+      return;
+    }
+    if (localIs(name, "Compression")) {
+      const char* method = attrLocal(atts, "Method");
+      // LCP's historical default is deflated content; only Method="0"
+      // declares an already-uncompressed plaintext.
+      method_ = method != nullptr && strcmp(method, "0") == 0 ? 0u : 8u;
+      const char* length = attrLocal(atts, "OriginalLength");
+      plainSize_ = length != nullptr ? static_cast<uint32_t>(strtoul(length, nullptr, 10)) : 0u;
+      haveCompression_ = true;
+      commit();
     }
   }
+
+  void onEndElement(const char* name) override {
+    if (localIs(name, "EncryptedData")) {
+      // An entry with no Compression property uses the default method.
+      if (haveUri_ && !haveCompression_) {
+        method_ = 8u;
+        plainSize_ = 0u;
+        commit();
+      }
+      haveUri_ = false;
+      haveCompression_ = false;
+    }
+  }
+
   bool contentEncrypted = false;
+  size_t count = 0;
+  bool overflow = false;
+
+ private:
+  void commit() {
+    if (info_ == nullptr || !haveUri_ || count >= capacity_) {
+      if (haveUri_ && info_ != nullptr) overflow = true;
+      return;
+    }
+    ContentEncryptionInfo& out = info_[count++];
+    out.nameHash = uriHash_;
+    out.plaintextSize = plainSize_;
+    out.method = static_cast<uint16_t>(method_);
+    out.reserved = 0;
+    haveCompression_ = true;
+  }
+
+  ContentEncryptionInfo* info_;
+  size_t capacity_;
+  uint32_t uriHash_ = 0;
+  uint32_t plainSize_ = 0;
+  unsigned method_ = 8u;
+  bool haveUri_ = false;
+  bool haveCompression_ = false;
 };
 
 }  // namespace xmlutil

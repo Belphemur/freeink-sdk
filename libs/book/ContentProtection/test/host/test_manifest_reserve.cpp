@@ -153,6 +153,11 @@ void verifyContentStreams() {
 }  // namespace
 
 // Inject failures into parser probes without adding a production test interface.
+// libstdc++ 15's <stdlib.h> writes `using std::malloc;` after this macro is
+// defined; give that name a local target so the test still compiles there.
+namespace std {
+using ::manifestTestMalloc;
+}
 #define malloc manifestTestMalloc
 #include "../../src/ProtectedBook.cpp"
 #undef malloc
