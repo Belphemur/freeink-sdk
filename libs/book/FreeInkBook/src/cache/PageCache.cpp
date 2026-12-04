@@ -64,6 +64,17 @@ uint32_t hashMix(uint32_t hash, uint32_t value) {
   return hash;
 }
 
+// True when [begin, end) can be one serialized page blob: after the header,
+// at least the mandatory blob header, and within the reader's sanity bound.
+// Shared by the mid-build writer read-back, the open-time index validation
+// and the O(1) per-read guard so the three paths cannot drift.
+bool blobSpanValid(uint32_t begin, uint32_t end) {
+  // The subtraction below is unsigned: a reversed span would wrap into a
+  // plausible small size and pass the bounds while reading past the file.
+  if (end < begin) return false;
+  return begin >= kHeaderSize && end - begin >= kBlobHeaderSize && end - begin <= kMaxBlobSize;
+}
+
 }  // namespace
 
 static BookStatus decodePageBlob(const uint8_t* blob, uint32_t blobLen, uint32_t pageIndex, Arena& scratch, Page* out);
@@ -424,7 +435,7 @@ BookStatus PageCacheWriter::readPage(uint32_t pageIndex, Arena& scratch, Page* o
     if (nextChunk == nullptr) return BookStatus::NotFound;
     blobEnd = nextChunk->offsets[(pageIndex + 1) % IndexChunk::kEntries];
   }
-  if (blobEnd <= blobOffset || blobEnd - blobOffset > kMaxBlobSize) return BookStatus::Stale;
+  if (!blobSpanValid(blobOffset, blobEnd)) return BookStatus::Stale;
   const uint32_t blobLen = blobEnd - blobOffset;
 
   uint8_t* blob = static_cast<uint8_t*>(scratch.alloc(blobLen, 4));
@@ -458,6 +469,17 @@ bool readRegionPairs(CacheStorage& storage, const char* name, uint32_t offset, u
       seconds[done + r] = getU32(chunk + r * 8 + 4);
     }
     done += records;
+  }
+  return true;
+}
+
+// Validates the whole page-index blob chain using only the arrays already in
+// the arena: no extra SD reads. Strictly increasing offsets and each span's
+// bound imply that every offset lies in [kHeaderSize, indexOffset_).
+bool indexDescribesValidBlobs(const uint32_t* offsets, uint32_t pageCount, uint32_t indexOffset) {
+  for (uint32_t i = 0; i < pageCount; ++i) {
+    const uint32_t end = i + 1 < pageCount ? offsets[i + 1] : indexOffset;
+    if (!blobSpanValid(offsets[i], end)) return false;
   }
   return true;
 }
@@ -532,6 +554,10 @@ BookStatus PageCacheReader::open(CacheStorage& storage, const char* name, uint32
   if (!readRegionPairs(storage, name, indexOffset_, offsets_, charStarts_, pageCount)) {
     return BookStatus::IoError;
   }
+  // A structurally valid shell with garbage blob offsets used to open Ok and
+  // fail every read with Stale (issue #360). Refuse it at chapter entry so
+  // the firmware's Stale → rebuild path can act on it.
+  if (!indexDescribesValidBlobs(offsets_, pageCount, indexOffset_)) return BookStatus::Stale;
   anchorHashes_ = arena.allocArray<uint32_t>(anchorCount);
   anchorChars_ = arena.allocArray<uint32_t>(anchorCount);
   if ((anchorHashes_ == nullptr || anchorChars_ == nullptr) && anchorCount != 0) {
@@ -575,7 +601,7 @@ BookStatus PageCacheReader::readPage(uint32_t pageIndex, Arena& scratch, Page* o
   if (pageIndex >= pageCount_) return BookStatus::NotFound;
   const uint32_t blobOffset = offsets_[pageIndex];
   const uint32_t blobEnd = pageIndex + 1 < pageCount_ ? offsets_[pageIndex + 1] : indexOffset_;
-  if (blobEnd <= blobOffset || blobEnd - blobOffset > kMaxBlobSize) return BookStatus::Stale;
+  if (!blobSpanValid(blobOffset, blobEnd)) return BookStatus::Stale;
   const uint32_t blobLen = blobEnd - blobOffset;
 
   uint8_t* blob = static_cast<uint8_t*>(scratch.alloc(blobLen, 4));
