@@ -126,11 +126,15 @@ detect purely byte-level payload corruption at open.
 
 ## Verification
 
-- New host regressions in `test/host/test_cache.cpp`: valid shell with
-  zeroed/overwritten blob payloads, non-monotonic offsets, oversized blob,
-  out-of-range offsets, and the scratch probe's eight-page scenario all
+- New host regressions in `test/host/test_cache.cpp`: index-level corruption
+  (non-monotonic, oversized, below-header, too-short (< `kBlobHeaderSize`),
+  and past-index offsets, plus the scratch probe's eight-page scenario) all
   return `Stale` at `open()`; a healthy roundtrip still returns `Ok`; the
   torn-footer cases remain unchanged.
+- Byte-level payload corruption with an intact index is deliberately *not*
+  detected at open (decision §3): the regression pins `open() == Ok` followed
+  by `readPage() == Stale` for every page, the case left to the checksum
+  follow-up and the firmware's status-aware self-heal.
 - Synthetic fixture: `test/fixtures/gen_lorem_issue360.py` builds a
   deterministic, licensed-EPUB-free book with the reported shape, assembled
   by `test/host/run.sh` so a real book open/build/read cycle can be added to
