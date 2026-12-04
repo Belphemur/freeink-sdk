@@ -221,6 +221,9 @@ fi
 make_epub "$BUILD_DIR/fixtures/ncxonly" ncxonly.epub -9
 head -c 4096 /dev/zero > "$BUILD_DIR/fixtures/garbage.bin"
 python3 ../fixtures/gen_omnibus.py "$BUILD_DIR/fixtures/omnibus.epub" 1700 >/dev/null
+# Deterministic, licensed-EPUB-free issue #360 shape (81 itemrefs, short
+# spine 2 with hidden anchors/link/rule/PNG) for the end-to-end cache test.
+python3 ../fixtures/gen_lorem_issue360.py "$BUILD_DIR/fixtures/issue360.epub" >/dev/null
 
 # --- build ------------------------------------------------------------------
 # Default (internal): compile the vendored third_party expat/miniz/etc. With
