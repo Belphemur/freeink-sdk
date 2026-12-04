@@ -55,9 +55,10 @@ After `readRegionPairs()` has loaded the index, validate every page slot in
 
 Any violation returns `BookStatus::Stale` from `open()`. This is O(pageCount)
 comparisons over arrays already in the arena: **zero extra SD reads**, and
-the reader's existing open read-count budget stays unchanged. The same rule
-is shared with `readPage()` through one non-template helper in the cache TU,
-so the fast path cannot drift from the open-time verdict.
+the reader's existing open read-count budget stays unchanged. The per-blob
+rule lives in one non-template `blobSpanValid(begin, end)` helper used by
+both the open-time index loop and `readPage()`'s O(1) guard, so the fast path
+cannot drift from the open-time verdict.
 
 The footer/index geometry checks and the torn-write magic checks remain as
 they are. A partial (`FIBx`) file uses the same index rules; its watermark
@@ -101,9 +102,9 @@ detect purely byte-level payload corruption at open.
 
 ### 4. DRY > SOLID > KISS ordering
 
-- **DRY**: one `blobsWellFormed(offsets, pageCount, indexOffset)` helper is
-  called from both `open()` and `readPage()`. The identical bounds rule is
-  not duplicated.
+- **DRY**: one `blobSpanValid(begin, end)` helper is called by the open-time
+  index loop and by `readPage()`. The identical bounds rule is not
+  duplicated; the loop is open-only so page reads stay O(1).
 - **SOLID**: validation belongs to the reader: `open()` is responsible for
   deciding whether a file is usable; `readPage()` keeps its per-page guard
   for defensive use. The writer contract does not change.
