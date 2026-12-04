@@ -215,6 +215,24 @@ LayoutParams makeParams(BookFont& font, uint16_t baseSizePx) {
 }
 
 // Lays out the big chapter into the cache; returns the generation hash.
+uint32_t getU32At(const uint8_t* p) {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
+         (static_cast<uint32_t>(p[3]) << 24);
+}
+
+void putU32At(uint8_t* p, uint32_t v) {
+  for (int i = 0; i < 4; ++i) p[i] = static_cast<uint8_t>(v >> (8 * i));
+}
+
+void putU16At(uint8_t* p, uint16_t v) {
+  p[0] = static_cast<uint8_t>(v);
+  p[1] = static_cast<uint8_t>(v >> 8);
+}
+
+bool rewriteCache(HostCacheStorage& cache, const char* name, const uint8_t* bytes, uint32_t len) {
+  return cache.beginWrite(name) && cache.write(bytes, len) && cache.endWrite();
+}
+
 uint32_t buildCache(HostFileSource& source, Book& book, HostCacheStorage& cache,
                     const LayoutParams& params, Arena& scratch, uint32_t* pagesOut) {
   const uint32_t hash = layoutGenerationHash(params, /*fontFingerprint=*/1);
@@ -235,6 +253,100 @@ uint32_t buildCache(HostFileSource& source, Book& book, HostCacheStorage& cache,
   scratch.release(marked);
   if (pagesOut != nullptr) *pagesOut = pages;
   return hash;
+}
+
+// Issue #360: a file whose shell (magic/version/generation/footer arithmetic)
+// is intact but whose page index cannot describe valid blobs must be refused
+// at open, not after the firmware has retried every page read. The offset
+// checks are in-memory; no extra SD reads are allowed at open.
+void testOpenRejectsCorruptIndex(HostCacheStorage& cache) {
+  HostFileSource source;
+  CHECK(source.open(fixture("minimal.epub")));
+  Arena bookArena(bookBuf, sizeof(bookBuf));
+  Arena scratch(scratchBuf, sizeof(scratchBuf));
+  Book book;
+  CHECK_EQ(static_cast<int>(book.open(source, bookArena, scratch)), static_cast<int>(BookStatus::Ok));
+
+  FakeFont font;
+  const LayoutParams params = makeParams(font, 16);
+  uint32_t pages = 0;
+  const uint32_t hash = buildCache(source, book, cache, params, scratch, &pages);
+  char name[64];
+  CHECK(pageCacheName(1, hash, name, sizeof(name)));
+  CHECK(pages > 3);
+
+  // Healthy path first: the new validation must not reject a real cache.
+  Arena goodArena(cacheBuf, sizeof(cacheBuf));
+  PageCacheReader good;
+  CHECK_EQ(static_cast<int>(good.open(cache, name, hash, goodArena)), static_cast<int>(BookStatus::Ok));
+  CHECK_EQ(good.pageCount(), pages);
+
+  const int64_t fileSize = cache.fileSize(name);
+  CHECK(fileSize > 32);
+  const uint32_t size = static_cast<uint32_t>(fileSize);
+  uint8_t* original = new uint8_t[size];
+  uint8_t* bytes = new uint8_t[size];
+  CHECK_EQ(cache.readAt(name, 0, original, size), static_cast<int32_t>(size));
+  const uint32_t indexOffset = getU32At(original + size - 24);
+  const uint32_t pageCount = getU32At(original + size - 20);
+  CHECK_EQ(pageCount, pages);
+  CHECK(indexOffset > 128u * 1024u + 16u);  // room for the oversized-blob case
+
+  struct Case {
+    const char* name;
+    uint32_t page;
+    uint32_t value;
+  };
+  const Case cases[] = {
+      {"bad-nonmonotonic.fibp", 1, getU32At(original + indexOffset)},
+      {"bad-oversize.fibp", 1, 12u + 128u * 1024u + 1u},
+      {"bad-below-header.fibp", 0, 0u},
+      {"bad-past-index.fibp", pageCount - 1, indexOffset + 16u},
+  };
+  for (const Case& c : cases) {
+    std::memcpy(bytes, original, size);
+    putU32At(bytes + indexOffset + c.page * 8, c.value);
+    CHECK(rewriteCache(cache, c.name, bytes, size));
+    Arena badArena(cacheBuf, sizeof(cacheBuf));
+    PageCacheReader bad;
+    CHECK_EQ(static_cast<int>(bad.open(cache, c.name, hash, badArena)), static_cast<int>(BookStatus::Stale));
+    cache.remove(c.name);
+  }
+
+  // Port of /tmp/issue-360/cache_corruption_probe.cpp: overwrite every blob
+  // payload with a plausible header and one run whose declared length is far
+  // beyond the blob, leaving header/footer/index/generation untouched. ADR
+  // 2026-12-04 deliberately defers a payload digest, so this byte-level case
+  // still opens Ok; the regression pins that all reads are classified Stale
+  // (the firmware's separate status-aware PR handles the self-heal).
+  std::memcpy(bytes, original, size);
+  for (uint32_t p = 0; p < pageCount; ++p) {
+    const uint32_t begin = getU32At(original + indexOffset + p * 8);
+    const uint32_t end = p + 1 < pageCount ? getU32At(original + indexOffset + (p + 1) * 8) : indexOffset;
+    CHECK(end > begin + 24);
+    std::memset(bytes + begin, 0, end - begin);
+    putU32At(bytes + begin, p * 100);
+    putU16At(bytes + begin + 4, 1);  // runCount = 1
+    putU16At(bytes + begin + 24, 0xFFFF);  // run.len beyond the blob
+  }
+  const char* payloadName = "bad-payload.fibp";
+  CHECK(rewriteCache(cache, payloadName, bytes, size));
+  Arena payloadArena(cacheBuf, sizeof(cacheBuf));
+  PageCacheReader payload;
+  CHECK_EQ(static_cast<int>(payload.open(cache, payloadName, hash, payloadArena)), static_cast<int>(BookStatus::Ok));
+  for (uint32_t p = 0; p < payload.pageCount(); ++p) {
+    const size_t mark = scratch.mark();
+    Page page{};
+    CHECK_EQ(static_cast<int>(payload.readPage(p, scratch, &page)), static_cast<int>(BookStatus::Stale));
+    scratch.release(mark);
+  }
+  cache.remove(payloadName);
+
+  // Torn-footer handling is unchanged: cutting the file off must stay
+  // Stale/NotFound, never Ok. Existing testRoundtripAndStaleness covers it.
+  delete[] original;
+  delete[] bytes;
+  cache.remove(name);
 }
 
 void testRoundtripAndStaleness(HostCacheStorage& cache) {
@@ -863,6 +975,7 @@ int main(int argc, char** argv) {
     CHECK(hyphenator.init(hyphBuf, static_cast<uint32_t>(n)));
   }
 
+  testOpenRejectsCorruptIndex(cache);
   testRoundtripAndStaleness(cache);
   testOpenReadCallCount(cache);
   testPositionMigration(cache);
