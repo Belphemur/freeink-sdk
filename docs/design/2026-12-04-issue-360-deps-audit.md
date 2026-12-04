@@ -18,6 +18,19 @@ dependencies still qualify for "keep".
 | miniz (Belphemur fork) | `master` `a6bf8fc` | `master` `a6bf8fc` | fork `master` `a6bf8fc` (no newer commit); `feature/psram-alloc` is an ancestor | Keep. No newer fork commit. | `src/vendor/miniz_impl.c` and `miniz_cores_impl.c` compile `full_miniz.h`, the split `miniz.c`/`miniz_cores.c` layout and the ESP ROM/PSRAM renames from `MinizConfig.h`. `ZipCatalog` uses the fork's archive API through this wrapper. |
 | miniz (upstream richgel999) | not pinned (fork is pinned) | not pinned (fork is pinned) | release `3.1.2` (`77d0dce`) | Defer switching source. Newer upstream exists, but it is not a drop-in gitlink replacement. | Upstream ships `miniz.h` plus split `miniz_*.c/.h` files and no `full_miniz.h`/`miniz_cores.c`. Re-pointing the gitlink would break both vendor wrapper includes and remove the fork's ESP32 mask-ROM core binding / PSRAM allocation behavior. Porting that contract is a separate dependency migration, not a cache-robustness fix. |
 
+Known upstream JPEGDEC defect retained by the `ff585f2` pin (review 2026-12-04):
+in progressive 4:2:0 DC-only decoding, skipped chroma MCUs are redirected to
+`sMCUs[0]` (`jpeg.inl:1855-1856`) and their DC predictor is written into luma
+block 0 (`jpeg.inl:1909`). The SDK requests `EIGHT_BIT_GRAYSCALE` Y-only output
+(`src/render/ImageRenderer.cpp:397`), so a neutral chroma predictor can zero the
+top-left luma block on that path. `testProgressiveJpeg` pins tonal ordering,
+which still rejects a blank or inverted decode but does not assert block 0.
+`git ls-remote origin HEAD refs/heads/master` still reports `ff585f2` (the
+`origin/opt` branch `cbb5609` optimizes IDCT but does not fix this write), so
+there is no fixed upstream pin to bump to. Vendored upstream code is not
+patched here; the defect is carried as an upstream follow-up, not a regression
+introduced by this PR.
+
 ## Progressive-JPEG fixture is Pillow-version-sensitive
 
 `test/host/run.sh` generates `pattern_prog.jpg` with whichever Pillow is on
