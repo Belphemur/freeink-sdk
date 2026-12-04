@@ -296,17 +296,24 @@ void testOpenRejectsCorruptIndex(HostCacheStorage& cache) {
     const char* name;
     uint32_t page;
     uint32_t value;
+    int secondPage;  // -1 when only one index entry is corrupted
+    uint32_t secondValue;
   };
   const Case cases[] = {
-      {"bad-nonmonotonic.fibp", 1, getU32At(original + indexOffset)},
-      {"bad-oversize.fibp", 1, 12u + 128u * 1024u + 1u},
-      {"bad-below-header.fibp", 0, 0u},
-      {"bad-short-span.fibp", pageCount - 1, indexOffset - 1u},  // 1 byte: below kBlobHeaderSize
-      {"bad-past-index.fibp", pageCount - 1, indexOffset + 16u},
+      {"bad-nonmonotonic.fibp", 1, getU32At(original + indexOffset), -1, 0u},
+      {"bad-oversize.fibp", 1, 12u + 128u * 1024u + 1u, -1, 0u},
+      {"bad-below-header.fibp", 0, 0u, -1, 0u},
+      {"bad-short-span.fibp", pageCount - 1, indexOffset - 1u, -1, 0u},  // 1 byte: below kBlobHeaderSize
+      {"bad-past-index.fibp", pageCount - 1, indexOffset + 16u, -1, 0u},
+      // Reversed u32 span: 28 - 0xfffffff0 wraps to 44, inside both size
+      // bounds. The second entry must also be lowered so earlier pages keep
+      // valid spans and the wrapped pair is the first one validated.
+      {"bad-wrapped-span.fibp", 0, 0xfffffff0u, 1, 28u},
   };
   for (const Case& c : cases) {
     std::memcpy(bytes, original, size);
     putU32At(bytes + indexOffset + c.page * 8, c.value);
+    if (c.secondPage >= 0) putU32At(bytes + indexOffset + c.secondPage * 8, c.secondValue);
     CHECK(rewriteCache(cache, c.name, bytes, size));
     Arena badArena(cacheBuf, sizeof(cacheBuf));
     PageCacheReader bad;

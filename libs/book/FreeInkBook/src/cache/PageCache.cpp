@@ -69,6 +69,9 @@ uint32_t hashMix(uint32_t hash, uint32_t value) {
 // Shared by the mid-build writer read-back, the open-time index validation
 // and the O(1) per-read guard so the three paths cannot drift.
 bool blobSpanValid(uint32_t begin, uint32_t end) {
+  // The subtraction below is unsigned: a reversed span would wrap into a
+  // plausible small size and pass the bounds while reading past the file.
+  if (end < begin) return false;
   return begin >= kHeaderSize && end - begin >= kBlobHeaderSize && end - begin <= kMaxBlobSize;
 }
 
