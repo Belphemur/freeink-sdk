@@ -301,6 +301,7 @@ void testOpenRejectsCorruptIndex(HostCacheStorage& cache) {
       {"bad-nonmonotonic.fibp", 1, getU32At(original + indexOffset)},
       {"bad-oversize.fibp", 1, 12u + 128u * 1024u + 1u},
       {"bad-below-header.fibp", 0, 0u},
+      {"bad-short-span.fibp", pageCount - 1, indexOffset - 1u},  // 1 byte: below kBlobHeaderSize
       {"bad-past-index.fibp", pageCount - 1, indexOffset + 16u},
   };
   for (const Case& c : cases) {

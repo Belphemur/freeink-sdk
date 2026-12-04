@@ -65,11 +65,11 @@ uint32_t hashMix(uint32_t hash, uint32_t value) {
 }
 
 // True when [begin, end) can be one serialized page blob: after the header,
-// nonempty, and within the reader's sanity bound. Shared by the mid-build
-// writer read-back, the open-time index validation and the O(1) per-read
-// guard so the three paths cannot drift.
+// at least the mandatory blob header, and within the reader's sanity bound.
+// Shared by the mid-build writer read-back, the open-time index validation
+// and the O(1) per-read guard so the three paths cannot drift.
 bool blobSpanValid(uint32_t begin, uint32_t end) {
-  return begin >= kHeaderSize && end > begin && end - begin <= kMaxBlobSize;
+  return begin >= kHeaderSize && end - begin >= kBlobHeaderSize && end - begin <= kMaxBlobSize;
 }
 
 }  // namespace
