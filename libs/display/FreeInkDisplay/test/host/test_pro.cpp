@@ -10,6 +10,7 @@
 #include "src/driver/Ssd1677Driver.h"
 #include "src/driver/Uc8179Driver.h"
 #include "src/driver/Uc8279X4Driver.h"
+#include "src/driver/UcVcom.h"
 #include "src/lut/Ssd1677Luts.h"
 #include "src/lut/X4ProTextAaLuts.h"
 #include "src/lut/X4ProImageLuts.h"
@@ -1603,6 +1604,133 @@ static void testUc8279X4LeavingReaderHalf() {
   for (size_t i = 0; i < half.size(); ++i) assert(fast[i].command == half[i].command && fast[i].bytes == half[i].bytes);
 }
 
+// The old plane never claims a transition that does not happen: Half and Full
+// seed it white, also right after a Direct gray image, with one refresh each.
+// Reader page turns run stock's tables, which drive only pixels that change.
+static void testUc8279X4OldPlaneAndReaderTurn() {
+  const auto board = BoardConfig::ACTIVE.board;
+  Uc8279X4Driver d;
+  EpdBus bus;
+  d.begin(bus);
+  Bytes a(48000, 0xff), b(48000, 0xff);
+  a[0] = 0x00;
+  b[1] = 0x00;
+  const auto count = [&](uint8_t command) {
+    unsigned n = 0;
+    for (const auto& w : bus.writes) n += w.command == command;
+    return n;
+  };
+  // The DTM1 upload in front of the refresh command.
+  const auto oldPlaneIsWhite = [&] {
+    const Bytes* old = nullptr;
+    for (const auto& w : bus.writes) {
+      if (w.command == 0x12) break;
+      if (w.command == 0x10) old = &w.bytes;
+    }
+    assert(old && !old->empty());
+    for (const uint8_t v : *old) assert(v == 0xff);
+  };
+  for (const auto mode : {RefreshMode::Full, RefreshMode::Half}) {
+    bus.clear();
+    d.display(bus, a.data(), nullptr, mode, false);
+    assert(count(0x12) == 1);
+    oldPlaneIsWhite();
+  }
+  d.beginGrayscale(bus, a.data(), GrayscaleMode::Direct, RefreshMode::Fast, false);
+  d.copyGrayscaleLsb(bus, a.data());
+  d.copyGrayscaleMsb(bus, b.data());
+  d.displayGray(bus, a.data(), false, nullptr, false);
+  bus.clear();
+  d.display(bus, b.data(), nullptr, RefreshMode::Fast, false);
+  assert(count(0x12) == 1);
+  oldPlaneIsWhite();
+
+  const bool stock = board == BoardConfig::Board::XteinkX4Pro || board == BoardConfig::Board::XteinkX4Classic;
+  d.setReaderRefresh(true);
+  bus.clear();
+  d.display(bus, a.data(), nullptr, RefreshMode::Fast, false);
+  assert(count(0x12) == 1 && count(0x91) == 1);
+  if (stock) {
+    for (uint8_t reg = 0x20; reg <= 0x24; ++reg) assert(count(reg) == 1 && lastPlane(bus, reg).size() == 49);
+    const Bytes& toWhite = lastPlane(bus, 0x22);
+    const Bytes& toBlack = lastPlane(bus, 0x23);
+    assert(Bytes(toWhite.begin(), toWhite.begin() + 7) == Bytes({0x01, 0x8a, 0x81, 0x89, 0x01, 0x01, 0x01}));
+    assert(Bytes(toBlack.begin(), toBlack.begin() + 7) == Bytes({0x01, 0x4a, 0x41, 0x49, 0x01, 0x01, 0x01}));
+    for (const uint8_t reg : {0x20, 0x21, 0x24})
+      for (const uint8_t v : lastPlane(bus, reg)) assert((v >> 6) == 0);
+    assert(lastRegister(bus, 0x00) & 0x20);
+  } else {
+    assert(count(0x22) == 0 && !(lastRegister(bus, 0x00) & 0x20));
+  }
+  // Outside the reader a fast refresh keeps the OTP waveform.
+  d.setReaderRefresh(false);
+  bus.clear();
+  d.display(bus, b.data(), nullptr, RefreshMode::Fast, false);
+  assert(count(0x12) == 1 && count(0x22) == 0 && !(lastRegister(bus, 0x00) & 0x20));
+  free(d._grayBase);
+}
+
+// UC8179: same rules as the UC8279 test above. Reader page turns run stock's
+// transition tables with a no-drive table for held black pixels.
+static void testUc8179OldPlaneAndReaderTurn() {
+  const auto board = BoardConfig::ACTIVE.board;
+  Uc8179Driver d;
+  EpdBus bus;
+  d.begin(bus);
+  Bytes a(48000, 0xff), b(48000, 0xff);
+  a[0] = 0x00;
+  b[1] = 0x00;
+  const auto count = [&](uint8_t command) {
+    unsigned n = 0;
+    for (const auto& w : bus.writes) n += w.command == command;
+    return n;
+  };
+  const auto oldPlaneIsWhite = [&] {
+    const Bytes* old = nullptr;
+    for (const auto& w : bus.writes) {
+      if (w.command == 0x12) break;
+      if (w.command == 0x10) old = &w.bytes;
+    }
+    assert(old && !old->empty());
+    for (const uint8_t v : *old) assert(v == 0xff);
+  };
+  for (const auto mode : {RefreshMode::Full, RefreshMode::Half}) {
+    bus.clear();
+    d.display(bus, a.data(), nullptr, mode, false);
+    assert(count(0x12) == 1);
+    oldPlaneIsWhite();
+  }
+  d.beginGrayscale(bus, a.data(), GrayscaleMode::Direct, RefreshMode::Fast, false);
+  d.copyGrayscaleLsb(bus, a.data());
+  d.copyGrayscaleMsb(bus, b.data());
+  d.displayGray(bus, a.data(), false, nullptr, false);
+  bus.clear();
+  d.display(bus, b.data(), nullptr, RefreshMode::Fast, false);
+  assert(count(0x12) == 1);
+  oldPlaneIsWhite();
+
+  const bool stock = board == BoardConfig::Board::XteinkX4Pro || board == BoardConfig::Board::XteinkX4Classic;
+  d.setReaderRefresh(true);
+  bus.clear();
+  d.display(bus, a.data(), nullptr, RefreshMode::Fast, false);
+  assert(count(0x12) == 1 && count(0x91) == 1);
+  if (stock) {
+    for (uint8_t reg = 0x20; reg <= 0x24; ++reg) assert(count(reg) == 1 && lastPlane(bus, reg).size() == 42);
+    assert(lastPlane(bus, 0x22)[0] == 0xAA && lastPlane(bus, 0x23)[0] == 0x55);
+    Bytes held = {0x00, 0x0A, 0x00, 0x00, 0x00, 0x01};
+    held.resize(42, 0);
+    assert(lastPlane(bus, 0x24) == held);
+    assert(lastRegister(bus, 0x00) & 0x20);
+  } else {
+    assert(count(0x22) == 0 && !(lastRegister(bus, 0x00) & 0x20));
+  }
+  d.setReaderRefresh(false);
+  bus.clear();
+  d.display(bus, b.data(), nullptr, RefreshMode::Fast, false);
+  assert(count(0x12) == 1 && count(0x22) == 0 && !(lastRegister(bus, 0x00) & 0x20));
+  free(d._grayBase);
+}
+
 // SSD1677 cleanup leaves text selectors in RED. The next text page overwrites
 // them; a B/W refresh that diffs against RED first restores the shown page.
 static void testSsd1677DeferredTextRestore() {
@@ -1743,6 +1871,40 @@ static void testTextAaAllocationFailure() {
 }
 
 // Stock 26120701's text-page VCOM_DC from the panel's default.
+namespace freeink {
+extern uint8_t vcomHistory;
+extern unsigned vcomRecords;
+extern uint8_t vcomWindowMin, vcomWindowMax;
+}
+
+// X4 Pro / X4 Classic: wake uses the recorded median (stock 0x14 without one)
+// and never measures; refreshVcom records one reading in the X4 window.
+template <typename Driver>
+static void testX4VcomHistory() {
+  const auto board = BoardConfig::ACTIVE.board;
+  EpdBus bus;
+  Driver driver;
+  vcomRecords = 0;
+  vcomHistory = 0;
+  driver.begin(bus);
+  assert(driver._vcomDc == 0x14 && vcomRecords == 0);
+  vcomHistory = 0x16;
+  driver.begin(bus);
+  assert(driver._vcomDc == 0x16 && vcomRecords == 0);
+  vcomHistory = 0x18;
+  driver.refreshVcom(bus);
+  assert(vcomRecords == 1 && driver._vcomDc == 0x18 && driver._isScreenOn);
+  assert(vcomWindowMin == ucvcom::X4_WINDOW.minReading && vcomWindowMax == ucvcom::X4_WINDOW.maxReading);
+  // Other boards on these drivers keep the fixed value and never measure.
+  BoardConfig::ACTIVE.board = BoardConfig::Board::XteinkX4;
+  driver.begin(bus);
+  driver.refreshVcom(bus);
+  assert(vcomRecords == 1 && driver._vcomDc == 0x14);
+  BoardConfig::ACTIVE.board = board;
+  vcomHistory = 0;
+  free(driver._grayBase);
+}
+
 static void testTextVcom() {
   assert(TextPagePolicy::textVcom(0x14) == 0x04);
   assert(TextPagePolicy::textVcom(0x15) == 0x05);
@@ -1859,9 +2021,13 @@ int main(int argc, char** argv) {
     testStockTextPolicy<Uc8179Driver>();
     testStockTextPolicy<Uc8279X4Driver>();
     testUc8279X4LeavingReaderHalf();
+    testUc8279X4OldPlaneAndReaderTurn();
+    testUc8179OldPlaneAndReaderTurn();
     testTextAaAllocationFailure<Ssd1677Driver>();
     testTextAaAllocationFailure<Uc8179Driver>();
     testTextAaAllocationFailure<Uc8279X4Driver>();
+    testX4VcomHistory<Uc8179Driver>();
+    testX4VcomHistory<Uc8279X4Driver>();
     for (uint8_t variant : {0x02, 0x03, 0x67, 0x68, 0x69, 0x41, 0x42}) {
       BoardConfig::ACTIVE.displayControllerVariant = variant;
       testOnePassText<Uc8279X4Driver>();

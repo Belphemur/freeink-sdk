@@ -70,6 +70,7 @@ class Uc8179Driver : public PanelDriver {
   void setReaderRefresh(bool reading) override { _readerRefresh = reading; }
   void begin(EpdBus& bus) override;
   void deepSleep(EpdBus& bus) override;
+  void refreshVcom(EpdBus& bus) override;
   // Measured on an X4 Pro with a gray chart through the sleep image path: dark
   // and light gray at 0.24 and 0.70 of the way from black to white.
   void imageGrayLevels(uint8_t levels[4]) const override {
@@ -125,7 +126,6 @@ class Uc8179Driver : public PanelDriver {
   bool _vcomDefault = false;
   // The panel's VCOM_DC, measured at the first power-on (X4 Pro / X4C).
   uint8_t _vcomDc = 0x14;
-  bool _vcomMeasured = false;
   TextPagePolicy _textPolicy;
   uint8_t psr1() const { return _s3Stock ? 0x48 : _cfg.psr1; }
   uint8_t pfs() const { return _s3Stock ? 0x00 : _cfg.pfs; }
@@ -181,7 +181,6 @@ class Uc8179Driver : public PanelDriver {
   bool _absoluteGrayPlanes = false;
   bool _absoluteInput = false;
   bool _directGrayPass = false;
-  bool _directGrayOnPanel = false;
   bool _directGrayConfigured = false;
   uint8_t _directGrayPlanes = 0;
 
@@ -198,8 +197,7 @@ class Uc8179Driver : public PanelDriver {
   // Set when cleanup skipped restoring the shown text-AA page into RAM.
   bool _textAaRestoreOwed = false;
   // Set after every grayscale refresh. The next ordinary Fast B/W paint uses
-  // stock's non-flashing XTF_PRE_BW_MID transition instead of DU. Explicit Half
-  // remains the complement-driven GC scrub for periodic and sleep cleanup.
+  // stock's non-flashing XTF_PRE_BW_MID transition instead of DU.
   bool _redriveAfterGray = false;
   // Tracks whether the first AA page has completed; Factory.bin skips the
   // XTF_PRE_BW_MID pre-pass only for that first page. AA activation itself uses
