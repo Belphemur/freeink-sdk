@@ -637,6 +637,16 @@ bool Uc8279X4Driver::powerOffPanel(EpdBus& bus) {
   return true;
 }
 
+// Measured on an X4 Classic with a gray chart through the sleep image path:
+// dark and light gray at about 0.17 and 0.49 of the way from black to white.
+// UC8279 X4 Pros use the same controller and take the same levels.
+void Uc8279X4Driver::imageGrayLevels(uint8_t levels[4]) const {
+  levels[0] = 0;
+  levels[1] = 43;
+  levels[2] = 125;
+  levels[3] = 255;
+}
+
 void Uc8279X4Driver::deepSleep(EpdBus& bus) {
   _textAa.invalidate();
   _directGrayOnPanel = false;
