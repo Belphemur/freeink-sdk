@@ -60,6 +60,10 @@ class PanelDriver {
   // issues POF when needed).
   virtual bool powerOffPanel(EpdBus& bus) { (void)bus; return false; }
 
+  // Measures and records the panel's VCOM_DC where the driver supports it. It
+  // takes several seconds and disturbs the image, so the caller redraws the
+  // screen afterwards (the sleep image is drawn after it).
+  virtual void refreshVcom(EpdBus& bus) { (void)bus; }
   // Called only after the host's complete frame (including grayscale) finishes.
   // Retain controller RAM and the partial-refresh baseline; never reset/sleep.
   virtual void powerOffBetweenFrames(EpdBus& bus) { (void)bus; }
@@ -209,6 +213,9 @@ class PanelDriver {
     (void)factoryMode;
     display(bus, fb, nullptr, RefreshMode::Fast, turnOff);
   }
+  // True after displayGray() returned with its waveform still running; the
+  // facade then completes it through displayFinish() before the next bus op.
+  virtual bool grayRefreshInFlight() const { return false; }
   // Diagnostic four-gray comparison. The full frame is first rendered with
   // the controller's flashing OTP waveform; `custom*` is then rebuilt with the
   // driver's non-flashing grayscale path. Default drivers keep the OTP frame.
