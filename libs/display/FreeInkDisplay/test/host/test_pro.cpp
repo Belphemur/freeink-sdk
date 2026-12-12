@@ -1026,6 +1026,30 @@ static void testOnePage() {
   assert(!driver._isScreenOn && !driver._pendingPowerOff);
 }
 
+static void testUc8179Progress() {
+  Uc8179Driver d;
+  EpdBus bus;
+  d.begin(bus);
+  Bytes page(48000, 0xff);
+  page[0] = 0;
+  d.display(bus, page.data(), nullptr, RefreshMode::Full, false);
+  Bytes held = {0, 10, 0, 0, 0, 1};
+  held.resize(42);
+  for (int tick = 0; tick < 3; ++tick) {
+    bus.clear();
+    page[50] ^= 0x80;
+    d.displayWindow(bus, page.data(), nullptr, 400, 0, 8, 1, false);
+    assert(lastPlane(bus, 0x21) == held && lastPlane(bus, 0x24) == held);
+    assert(lastPlane(bus, 0x22)[0] == 0xAA && lastPlane(bus, 0x23)[0] == 0x55);
+    assert(lastPlane(bus, 0x10) == lastPlane(bus, 0x13));
+    assert(lastRegister(bus, 0x00) & 0x20);
+  }
+  bus.clear();
+  d.display(bus, page.data(), nullptr, RefreshMode::Fast, false);
+  assert(!(lastRegister(bus, 0x00) & 0x20));
+  free(d._grayBase);
+}
+
 static void testDeferredGrayBase() {
   Uc8179Driver blocking, deferred;
   EpdBus first, second;
@@ -1612,9 +1636,31 @@ static void testUc8279X4LeavingReaderHalf() {
   for (size_t i = 0; i < half.size(); ++i) assert(fast[i].command == half[i].command && fast[i].bytes == half[i].bytes);
 }
 
+// A fast turn must keep the previous page until refresh, then sync the new one.
+template <class Driver>
+static void checkReaderTurns(Driver& d, EpdBus& bus, const Bytes& a, const Bytes& b) {
+  for (const auto* page : {&b, &b, &a}) {
+    bus.clear();
+    d.display(bus, page->data(), nullptr, RefreshMode::Fast, false);
+    bool partial = false, refreshed = false;
+    for (const auto& w : bus.writes) {
+      if (w.command == 0x91) partial = true;
+      if (w.command == 0x12) {
+        assert(partial && !refreshed);
+        refreshed = true;
+      }
+      if (w.command == 0x10) assert(refreshed);
+    }
+    const auto& target = lastPlane(bus, 0x13);
+    assert(refreshed && target == lastPlane(bus, 0x10));
+    const unsigned offset = std::is_same_v<Driver, Uc8179Driver> ? 47900 : 12000;
+    assert(target.size() == 60000 && std::equal(page->begin(), page->begin() + 100, target.begin() + offset));
+  }
+}
+
 // The old plane never claims a transition that does not happen: Half and Full
 // seed it white, also right after a Direct gray image, with one refresh each.
-// Reader page turns run stock's tables, which drive only pixels that change.
+// Pro and Classic use turn tables except on 0x68, which uses built-in DU.
 static void testUc8279X4OldPlaneAndReaderTurn() {
   const auto board = BoardConfig::ACTIVE.board;
   Uc8279X4Driver d;
@@ -1671,7 +1717,7 @@ static void testUc8279X4OldPlaneAndReaderTurn() {
     for (uint8_t reg = 0x20; reg <= 0x24; ++reg) assert(count(reg) == 0);
     assert(!(lastRegister(bus, 0x00) & 0x20));
   }
-  // Outside the reader a fast refresh keeps the OTP waveform.
+  checkReaderTurns(d, bus, a, b);
   d.setReaderRefresh(false);
   bus.clear();
   d.display(bus, b.data(), nullptr, RefreshMode::Fast, false);
@@ -1733,6 +1779,7 @@ static void testUc8179OldPlaneAndReaderTurn() {
   } else {
     assert(count(0x22) == 0 && !(lastRegister(bus, 0x00) & 0x20));
   }
+  checkReaderTurns(d, bus, a, b);
   d.setReaderRefresh(false);
   bus.clear();
   d.display(bus, b.data(), nullptr, RefreshMode::Fast, false);
@@ -2152,11 +2199,24 @@ int main(int argc, char** argv) {
   testLegacyTextStrips<Uc8179Driver>();
   testLegacyTextStrips<Uc8279X4Driver>();
   testTextAaCharge();
+  for (auto board : {BoardConfig::Board::XteinkX4, BoardConfig::Board::XteinkX4Pro, BoardConfig::Board::XteinkX4Classic}) {
+    BoardConfig::ACTIVE.board = board;
+    BoardConfig::ACTIVE.displayControllerVariant = 0;
+    testSsd1677StockTurn();
+    for (uint8_t id : {0x00, 0x01, 0x40}) {
+      BoardConfig::ACTIVE.displayControllerVariant = id;
+      testUc8179OldPlaneAndReaderTurn();
+    }
+    for (uint8_t id : {0x00, 0x02, 0x03, 0x41, 0x42, 0x67, 0x68, 0x69}) {
+      BoardConfig::ACTIVE.displayControllerVariant = id;
+      testUc8279X4OldPlaneAndReaderTurn();
+    }
+  }
+  BoardConfig::ACTIVE.displayControllerVariant = 0;
   for (auto board : {BoardConfig::Board::XteinkX4Pro, BoardConfig::Board::XteinkX4Classic}) {
     BoardConfig::ACTIVE.board = board;
     testOnePassText<Ssd1677Driver>();
     testSsd1677DeferredTextRestore();
-    testSsd1677StockTurn();
     testSsd1677StockTextPages();
     testSsd1677BlackPulseTextRestore();
     testOnePassText<Uc8179Driver>();
@@ -2166,11 +2226,9 @@ int main(int argc, char** argv) {
     for (uint8_t id : {0x02, 0x68}) {
       BoardConfig::ACTIVE.displayControllerVariant = id;
       testStockTextPolicy<Uc8279X4Driver>();
-      testUc8279X4OldPlaneAndReaderTurn();
     }
     BoardConfig::ACTIVE.displayControllerVariant = 0;
     testUc8279X4LeavingReaderHalf();
-    testUc8179OldPlaneAndReaderTurn();
     testTextAaAllocationFailure<Ssd1677Driver>();
     testTextAaAllocationFailure<Uc8179Driver>();
     testTextAaAllocationFailure<Uc8279X4Driver>();
@@ -2182,6 +2240,7 @@ int main(int argc, char** argv) {
     }
   }
   BoardConfig::ACTIVE.board = BoardConfig::Board::XteinkX4Pro;
+  testUc8179Progress();
   testDeferredGrayBase();
   testDeferredGrayFacadeUsesCurrentDrawFrame();
   testGrayscaleWindowBounds();
