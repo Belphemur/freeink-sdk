@@ -47,7 +47,7 @@ bool ucRecordVcomReading(EpdBus&, ucvcom::Window window) {
         exe = root / ("single" if single else "dual")
         command = [os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra",
                    "-Wno-unused-parameter", "-Wno-unused-function", "-DBOARD_HAS_PSRAM=1",
-                   "-DARDUINO=1", "-DFREEINK_DEVICE_X4PRO=1", "-DFREEINK_DEVICE_METALIO_EINK4=1", "-DFREEINK_DEVICE_ONEPAGE=1",
+                   "-DARDUINO=1", "-DFREEINK_DEVICE_X4PRO=1", "-DFREEINK_DEVICE_METALIO_EINK4_PLUS=1", "-DFREEINK_DEVICE_METALIO_EINK4=1", "-DFREEINK_DEVICE_ONEPAGE=1",
                    "-DFREEINK_DEVICE_WS397=1", "-DFREEINK_SSD1677_STOCK_TURNS=1",
                    "-I"+str(root), "-I"+str(root / "include")]
         if single:
@@ -81,7 +81,9 @@ bool ucRecordVcomReading(EpdBus&, ucvcom::Window window) {
     exe = root / "diag"
     command = [os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra",
                "-Wno-unused-parameter", "-Wno-unused-function", "-DBOARD_HAS_PSRAM=1",
-               "-DARDUINO=1", "-DFREEINK_UC8279X4_GRS_DIAG=1",
+               "-DARDUINO=1", "-DFREEINK_UC8279X4_GRS_DIAG=1", "-DFREEINK_DEVICE_X4PRO=1",
+               "-DFREEINK_DEVICE_METALIO_EINK4_PLUS=1", "-DFREEINK_DEVICE_METALIO_EINK4=1",
+               "-DFREEINK_DEVICE_ONEPAGE=1", "-DFREEINK_DEVICE_WS397=1", "-DFREEINK_SSD1677_STOCK_TURNS=1",
                "-I"+str(root), "-I"+str(root / "include")]
     command += [str(HERE / "test_pro.cpp"), str(root / "src/FreeInkDisplay.cpp")]
     command += [str(root / f"src/driver/{name}Driver.cpp") for name in drivers] + [str(root / "src/driver/UcVcomFake.cpp")]

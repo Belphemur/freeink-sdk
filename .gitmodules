@@ -17,3 +17,7 @@
 [submodule "libs/book/FreeInkBook/third_party/jpegdec"]
 	path = libs/book/FreeInkBook/third_party/jpegdec
 	url = https://github.com/bitbank2/JPEGDEC.git
+[submodule "libs/display/epdiy"]
+	path = libs/display/epdiy
+	url = https://github.com/Free-Ink/epdiy.git
+	branch = esp32s31
