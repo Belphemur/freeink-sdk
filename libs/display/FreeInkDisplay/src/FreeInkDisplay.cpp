@@ -448,7 +448,7 @@ FreeInkDisplay::RefreshMode FreeInkDisplay::resolveReleasedMode(RefreshMode mode
   // both planes and cannot ghost off a stale baseline. X3 keeps its baseline in the
   // controller (DTM1) and M5 uses a different model, so a host-side release never
   // degrades their fast path — no downgrade there.
-  if (mode == FAST_REFRESH && _panelSel == PanelSel::X4 && !frameBufferActive && !_singleBufferFastDiff) {
+  if (mode == FAST_REFRESH && fastRefreshNeedsHostFrame() && !frameBufferActive && !_singleBufferFastDiff) {
     return HALF_REFRESH;
   }
   return mode;
@@ -715,6 +715,8 @@ bool FreeInkDisplay::refreshBusy() {
   return _refreshPending && _bus.isBusy();
 }
 
+bool FreeInkDisplay::isRefreshBusy() const { return _driver != nullptr && _bus.isBusy(); }
+
 void FreeInkDisplay::displayBuffer(RefreshMode mode, bool turnOffScreen) {
   cancelGrayscalePass();
   _grayPassFailed = false;
@@ -790,7 +792,7 @@ void FreeInkDisplay::displayAsyncImpl(RefreshMode mode, bool turnOffScreen, bool
   // a panel whose displayFinish() re-reads the frame (X3 DTM1 sync) cannot
   // honor that; take the blocking path there. Use the noShadow entry (with its
   // frame-intact contract) or triggerDisplay() for X3 overlap.
-  if (_panelSel == PanelSel::X3) {
+  if (asyncRefreshHoldsFrameBuffer()) {
     displayBuffer(mode, turnOffScreen);
     return;
   }
@@ -862,7 +864,7 @@ void FreeInkDisplay::triggerDisplay(RefreshMode mode, bool turnOffScreen) {
 }
 
 void FreeInkDisplay::triggerDisplayAsync(RefreshMode mode, bool turnOffScreen) {
-  if (_panelSel == PanelSel::X3) {
+  if (asyncRefreshHoldsFrameBuffer()) {
     // X3's triggerDisplay() already returns while the waveform runs;
     // completeDisplay() remains its finish and finishDisplayAsync() a no-op.
     triggerDisplay(mode, turnOffScreen);
@@ -1299,6 +1301,18 @@ void FreeInkDisplay::requestResync(uint8_t settlePasses) {
   if (_driver) _driver->requestResync(settlePasses);
 }
 
+#if FREEINK_DEVICE_EEGO_A4
+void FreeInkDisplay::enableDirectGray() {
+  auto& panel = uc8279cA4Driver();
+  if (_driver == &panel) panel.enableDirectGray();
+}
+
+uint8_t* FreeInkDisplay::nextGrayPage(size_t planeBytes) {
+  auto& panel = uc8279cA4Driver();
+  return _driver == &panel && !_inverted ? panel.nextGrayPage(planeBytes) : nullptr;
+}
+#endif
+
 void FreeInkDisplay::setReaderRefresh(const bool reading) {
   if (_driver) _driver->setReaderRefresh(reading);
 }
@@ -1307,12 +1321,31 @@ void FreeInkDisplay::setOverlayFullTone(const bool fullTone) {
   if (_driver) _driver->setOverlayFullTone(fullTone);
 }
 
+void FreeInkDisplay::setTextDarkness(const uint8_t level) {
+  if (_driver) _driver->setTextDarkness(level <= 2 ? level : 0);
+}
+
 void FreeInkDisplay::setRefreshIdleHook(void (*hook)(void* ctx), void* ctx) {
   if (_driver) _driver->setRefreshIdleHook(hook, ctx);
 }
 
 void FreeInkDisplay::skipInitialResync() {
   if (_driver) _driver->skipInitialResync();
+}
+
+bool FreeInkDisplay::restoreVisibleFrame() {
+  if (!_driver || !frameBuffer) return false;
+  cancelGrayscalePass();
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  const bool invert = _inverted;
+  if (invert) invertBytes(frameBuffer, bufferSize);
+  const bool restored = _driver->restoreVisibleFrame(_bus, frameBuffer);
+  if (invert) invertBytes(frameBuffer, bufferSize);
+  if (!restored) return false;
+  _inversionDirty = false;
+  _shadowValid = false;
+  return true;
 }
 
 void FreeInkDisplay::setGlassFrame(const uint8_t* bwBuffer) {
@@ -1340,11 +1373,22 @@ void FreeInkDisplay::runMaintenance() {
 
 bool FreeInkDisplay::hasPendingMaintenance() const { return _driver && _driver->hasPendingMaintenance(); }
 
+bool FreeInkDisplay::needsControllerIdle() const {
+  return _driver && !_refreshPending && _driver->needsControllerIdle();
+}
+
 void FreeInkDisplay::controllerIdle() {
   if (!_driver) return;
   DisplayPmLock pmLock;
   syncPendingAsync();
   _driver->controllerIdle(_bus);
+}
+
+void FreeInkDisplay::preparePowerOn() {
+  if (!_driver) return;
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  _driver->preparePowerOn(_bus);
 }
 
 void FreeInkDisplay::requestCompleteWaveformNextRefresh() {
