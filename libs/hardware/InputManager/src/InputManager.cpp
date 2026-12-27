@@ -2145,6 +2145,7 @@ void InputManager::updateTouchFromIrq(const unsigned long now, const int irqRaw)
     touchReadAt = now + TOUCH_SAMPLE_DELAY_MS;
     TouchPoint point = {false, 0, 0, 0};
     if (readChsc6xPoint(point)) {
+      point.timestamp = now;  // the sample the long-press check subtracts from
       touchPoint = point;
       if (!touchPressed) {
         touchPressed = true;

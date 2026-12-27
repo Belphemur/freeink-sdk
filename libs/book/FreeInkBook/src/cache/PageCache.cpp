@@ -85,7 +85,8 @@ constexpr uint32_t kRuleRecSize = 7;
 // Bump when layout BEHAVIOR changes without a format change (ligatures,
 // breaking rules, spacing math) — stale caches would otherwise render with
 // mismatched widths after a firmware update.
-constexpr uint32_t kLayoutRevision = 16;  // 16: ImageProbe recognizes GIF/BMP dims — pages
+constexpr uint32_t kLayoutRevision = 17;  // 17: display:none no longer interrupts paragraph flow
+                                          // 16: ImageProbe recognizes GIF/BMP dims — pages
                                           //  carrying them now reserve image space; cached
                                           //  pages built before the bump permanently skip them
                                           //  15: LayoutParams gains characterSpacingPx /
