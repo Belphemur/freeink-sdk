@@ -42,7 +42,7 @@ jobs:
             ccache zip libexpat1-dev libjpeg-turbo-progs imagemagick python3-pil python3-fonttools clang libc++-dev libc++abi-dev
 
       # The compile cache and the last run's suite times (run.py starts the longest suites first).
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: |
             .cache/ccache
