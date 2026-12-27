@@ -24,7 +24,7 @@ jobs:
       CCACHE_MAXSIZE: 1G
     steps:
       # No epdiy or icon set: no runner builds epdiy, and the icon set must never be fetched.
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # These runners build against the fork's third-party submodules (FreeInkFont,
       # FreeInkBook, JPEGDEC); epdiy and the icon set stay unfetched.
