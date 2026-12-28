@@ -14,7 +14,7 @@
 //   25627 - 36798  Hangul syllables
 //   37000 - 45194  Indic (layout tables in LayoutData.h) and further scripts
 //   46000 - 46161  phonetic letters and marks (ipa::ranges), one drawing, made heavier for bold
-//   46500 - 46617  signs of Japanese print (symbols::ranges), one drawing for all styles, as for Han
+//   46500 - 46656  CJK signs and extra Han characters (symbols::ranges), one drawing for all styles, as for Han
 //
 // noto/Text.h has the glyph of every character, ligatures and kerning. Shaping is left to the caller.
 // Include this from one .cpp file. The data is large and only what is used is linked.
@@ -32,6 +32,9 @@
 #endif
 #include "noto/LatinData.h"
 #include "noto/MarkData.h"
+#if FREEINK_NOTO_COMPACT
+#include "noto/Compact.h"
+#endif
 #include "noto/MarkRules.h"
 #include "noto/Ready.h"
 #include "noto/Scripts.h"
@@ -57,7 +60,7 @@ static_assert(first >= scripts::end);
 }  // namespace ipa
 
 // Stars, circled numbers, units and so on. Also dashes and dots at the middle of the line, which
-// Chinese and Japanese books want in place of the Latin ones of the same codepoints.
+// Chinese and Japanese books use in place of the Latin ones at the same codepoints.
 namespace symbols {
 constexpr unsigned first = 46500;
 #if FREEINK_NOTO_IPA
@@ -72,33 +75,56 @@ enum class Style : uint8_t { Regular, Bold, Italic, BoldItalic };
 // heavier still, to keep its thin strokes. Clear hint.mono to draw the same weights in grays.
 enum class Use : uint8_t { Reader, Menu };
 
+#if FREEINK_NOTO_COMPACT
+using LetterBank = compact::Bank;
+#else
+using LetterBank = inktype::Bank;
+#endif
+
 struct Font {
-  const inktype::Bank* face;
+  const LetterBank* face;
   const uint8_t* advances;
-  const inktype::Bank* extension;
+  const LetterBank* extension;
   const uint8_t* extensionAdvances;
   const ready::Set* ready;     // Optional ready-drawn pixels of this face at this size
   uint16_t size;               // Pixels per em
   inktype::HintOptions hint;   // For glyphs below marksFirst
 
-  const inktype::Bank& bank(unsigned glyph) const {
+#if FREEINK_NOTO_COMPACT
+  const LetterBank& bank(unsigned glyph, unsigned& index) const {
+    index = local(glyph);
+    if (glyph >= marksFirst) return compact::markStyle;
+    if (glyph >= extensionFirst) return *extension;
+    if (!FREEINK_NOTO_LATIN_SERIF || !face->fallback) return *face;
+    const int slot = compact::serifSlot(glyph);
+    if (slot < 0) return *face->fallback;
+    index = unsigned(slot);
+    return *face;
+  }
+  bool isBold() const { return extension == &compact::extensionBold; }
+#else
+  const LetterBank& bank(unsigned glyph) const {
     return glyph >= marksFirst ? markStyle : glyph >= extensionFirst ? *extension : *face;
   }
+  bool isBold() const { return extension == &extensionBold; }
+#endif
   static unsigned local(unsigned glyph) {
     return glyph >= marksFirst ? glyph - marksFirst : glyph >= extensionFirst ? glyph - extensionFirst : glyph;
   }
-  bool isBold() const { return extension == &extensionBold; }
   bool isReady(unsigned glyph) const { return ready && ready->contains(glyph); }
 
-  // Sixteenths of a pixel. For glyphs below han::first.
-  uint16_t advance(unsigned glyph) const {
-    const unsigned i = local(glyph);
-    if (glyph >= marksFirst) return (marks::widths[i] * size * 16 + 500) / 1000;
+  // Design units of a glyph below han::first.
+  uint16_t width(unsigned glyph) const {
+    unsigned i = local(glyph);
+    if (glyph >= marksFirst) return marks::widths[i];
+#if FREEINK_NOTO_COMPACT
+    if (glyph < extensionFirst) i = compact::advanceClass[i];
+#endif
     const auto* pair = (glyph < extensionFirst ? advances : extensionAdvances) + (i / 2) * 3;
     const unsigned side = i & 1;
-    const unsigned units = pair[side] + 256u * ((pair[2] >> (4 * side)) & 15);
-    return (units * size * 16 + 500) / 1000;
+    return pair[side] + 256u * ((pair[2] >> (4 * side)) & 15);
   }
+  uint16_t advance(unsigned glyph) const { return (width(glyph) * size * 16 + 500) / 1000; }
 };
 
 // Measured from the letters x o H O d f p, l and e of these faces.
@@ -112,16 +138,28 @@ inline constexpr inktype::HintStyle hintStyles[2][4] = {
      {{{0, -10}, {552, 563}, {735, 747}, {783, 793}, {-247, -247}}, 100, 55},
      {{{0, -10}, {552, 563}, {735, 747}, {783, 793}, {-247, -247}}, 152, 63}}};
 
-// Without FREEINK_NOTO_SERIF this always returns Sans.
+// A partial Serif face falls back to Sans in the requested style.
 constexpr Font font(bool serif, Style style, uint16_t size, const ready::Set* ready = nullptr,
                     Use use = Use::Reader) {
-  constexpr const inktype::Bank* faces[][4] = {{&sansRegular, &sansBold, &sansItalic, &sansBoldItalic},
+#if FREEINK_NOTO_COMPACT
+  constexpr const LetterBank* faces[][4] = {
+      {&compact::sansRegular, &compact::sansBold, &compact::sansItalic, &compact::sansBoldItalic},
+      {&compact::serifRegular, &compact::serifBold, &compact::serifItalic, &compact::serifBoldItalic}};
+  using compact::extensionRegular;
+  using compact::extensionBold;
+  constexpr const uint8_t* widths[4] = {compact::widthsRegular, compact::widthsBold, compact::widthsItalic,
+                                         compact::widthsBoldItalic};
+#else
+  constexpr const uint8_t* widths[4] = {advancesRegular, advancesBold, advancesItalic, advancesBoldItalic};
+  constexpr const LetterBank* faces[][4] = {{&sansRegular, &sansBold, &sansItalic, &sansBoldItalic},
 #if FREEINK_NOTO_SERIF
                                                {&serifRegular, &serifBold, &serifItalic, &serifBoldItalic}
 #endif
   };
-  if (!FREEINK_NOTO_SERIF) serif = false;
-  constexpr const uint8_t* widths[4] = {advancesRegular, advancesBold, advancesItalic, advancesBoldItalic};
+#endif
+  if (!hasSerif) serif = false;
+  // The stored Serif sizes assume full coverage, including letters that use Sans here.
+  if (FREEINK_NOTO_LATIN_SERIF && serif) ready = nullptr;
   const bool bold = style == Style::Bold || style == Style::BoldItalic, menu = use == Use::Menu;
   const bool small = size < 24;
   return {faces[serif][unsigned(style)],
@@ -133,6 +171,18 @@ constexpr Font font(bool serif, Style style, uint16_t size, const ready::Set* re
           {&hintStyles[serif][unsigned(style)], uint8_t(!menu ? 0 : bold ? 18 : small ? 51 : 35), uint8_t(!menu ? 0 : bold ? 14 : small ? 38 : 26),
            menu}};
 }
+
+// Black and white menus. Whole-pixel stems need less extra weight than gray text.
+// Keep these weights and the optical kerning together when fitting another face.
+namespace menu {
+constexpr Font font(bool serif, Style style, uint16_t pixels) {
+  auto face = noto::font(serif, style, pixels, nullptr, Use::Menu);
+  const bool bold = style == Style::Bold || style == Style::BoldItalic;
+  face.hint.boldX = bold ? 9 : pixels < 24 ? 18 : 10;
+  face.hint.boldY = bold ? 11 : 22;
+  return face;
+}
+}  // namespace menu
 
 #if FREEINK_NOTO_IPA
 namespace ipa {
@@ -219,10 +269,17 @@ inline void metrics(const Font& font, unsigned glyph, Glyph& out) {
     out = {e.width, e.height, font.advance(glyph), e.left, e.top, uint16_t((e.width * e.height + 3) / 4), glyph};
     return;
   }
+  const auto width = font.width(glyph);
+#if FREEINK_NOTO_COMPACT
+  unsigned slot;
+  const auto& bank = font.bank(glyph, slot);
+  const auto shape = bank.shape(slot, width);
+#else
   const auto& shape = font.bank(glyph).shapes[Font::local(glyph)];
+#endif
   const bool grown = glyph < marksFirst && shape.count();
   outlineBox(shape, font.size, grown ? (font.hint.boldX + 1) / 2 : 0, grown ? (font.hint.boldY + 1) / 2 : 0,
-             font.advance(glyph), glyph, out);
+             (width * font.size * 16 + 500) / 1000, glyph, out);
 }
 
 inline inktype::Outline hinted;  // Too large for a small render stack
@@ -262,16 +319,28 @@ int draw(const Font& font, unsigned glyph, const Glyph& box, [[maybe_unused]] Ha
 #else
   if (glyph >= han::first) return -1;
 #endif
+#if FREEINK_NOTO_COMPACT
+  unsigned slot;
+  const auto& bank = font.bank(glyph, slot);
+  compact::References refs;
+  const unsigned count = compact::expand(bank, slot, refs);
+  constexpr unsigned em = 1000;
+#else
   const auto& bank = font.bank(glyph);
   const auto& shape = bank.shapes[Font::local(glyph)];
   const auto* refs = bank.refs + shape.offset();
+  const unsigned count = shape.count(), em = shape.em();
+#endif
   if (glyph < hintedEnd || (font.hint.boldX && glyph < marksFirst)) {
     auto hint = font.hint;
+#if FREEINK_NOTO_LATIN_SERIF
+    if (font.face->fallback && &bank != font.face) hint.style = &hintStyles[0][font.face->style];
+#endif
     if (glyph >= hintedEnd) hint.style = nullptr;
-    return inktype::renderHinted(&work, hinted, hint, refs, shape.count(), bank.geometry, bank.length, shape.em(),
+    return inktype::renderHinted(&work, hinted, hint, refs, count, bank.geometry, bank.length, em,
                                  font.size, box.left, box.top, box.width, box.height, out, capacity);
   }
-  return inktype::render<Rows, false, false, true>(&work, refs, shape.count(), bank.geometry, bank.length, shape.em(),
+  return inktype::render<Rows, false, false, true>(&work, refs, count, bank.geometry, bank.length, em,
                                                    font.size, box.left, box.top, box.width, box.height, out, capacity,
                                                    true);
 }
