@@ -18,6 +18,7 @@
 // padding-bottom/padding-left/padding-right (em/%/px/pt, also via the
 // padding shorthand), display:none, text-decoration (underline,
 // line-through, none).
+// display:inline and display:block clear display:none without changing flow.
 //
 // Ruby annotations (<ruby>/<rt>/<rp>) are not CSS: the layout parser handles
 // them structurally (see layout/ChapterLayout.h PageRuby) — <rp> fallback
@@ -52,7 +53,7 @@ struct CssDecl {
   int16_t paddingBottomPct = -1;
   int16_t paddingLeftPct = -1;  // -1 unset; % of em, block-level left inset
   int16_t paddingRightPct = -1;  // -1 unset; % of em, block-level right inset
-  int8_t displayNone = -1;     // -1 unset, 1 = display:none
+  int8_t displayNone = -1;     // -1 unset, 0 visible, 1 display:none
   int8_t underline = -1;       // -1 unset, 0 none, 1 underline
   int8_t strikethrough = -1;   // -1 unset, 0 none, 1 strikethrough
   int8_t vertAlign = -1;       // -1 unset, 0 baseline, 1 super, 2 sub
